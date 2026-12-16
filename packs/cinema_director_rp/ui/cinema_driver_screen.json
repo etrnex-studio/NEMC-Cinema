@@ -1,0 +1,13 @@
+{
+    "namespace": "cinema_driver",
+    "main": {
+        "type": "screen",
+        "is_showing_menu": false,
+        "should_steal_mouse": false,
+        "absorbs_input": false,
+        "render_game_behind": true,
+        "send_telemetry": false,
+        "low_frequency_rendering": false,
+        "controls": []
+    }
+}

@@ -1,0 +1,18 @@
+{
+    "format_version": 2,
+    "header": {
+        "name": "pack.name",
+        "description": "pack.description",
+        "uuid": "c1a0e9a1-7b3d-4f2e-9c10-5b8d4a7e0001",
+        "version": [0, 2, 0],
+        "min_engine_version": [1, 18, 0]
+    },
+    "modules": [
+        {
+            "description": "NEMC Cinema Director UI Driver Resource Module",
+            "type": "resources",
+            "uuid": "c1a0e9a1-7b3d-4f2e-9c10-5b8d4a7e0002",
+            "version": [0, 2, 0]
+        }
+    ]
+}

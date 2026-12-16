@@ -1,0 +1,131 @@
+name: Init Plugin
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugin_id:
+        description: "插件 ID（3-64 位 kebab-case，例如 my-cool-plugin）"
+        required: true
+        type: string
+      plugin_name:
+        description: "插件显示名称（1-64 字符）"
+        required: true
+        type: string
+      author:
+        description: "作者名称"
+        required: true
+        type: string
+      description:
+        description: "插件简介"
+        required: false
+        default: "NEMC Dev Workbench 插件"
+        type: string
+      tier:
+        description: "运行时层级"
+        required: true
+        default: "worker"
+        type: choice
+        options:
+          - declarative
+          - worker
+          - sidecar
+      gradient_preset:
+        description: "默认渐变图标预设编号（非负整数）"
+        required: false
+        default: "0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  init:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Apply plugin metadata
+        env:
+          INPUT_ID: ${{ inputs.plugin_id }}
+          INPUT_NAME: ${{ inputs.plugin_name }}
+          INPUT_AUTHOR: ${{ inputs.author }}
+          INPUT_DESC: ${{ inputs.description }}
+          INPUT_TIER: ${{ inputs.tier }}
+          INPUT_GRADIENT: ${{ inputs.gradient_preset }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const id = process.env.INPUT_ID.trim();
+            if (!/^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/.test(id)) {
+              throw new Error("无效 plugin_id: " + id);
+            }
+            const name = process.env.INPUT_NAME.trim();
+            if (!name || name.length > 64) {
+              throw new Error("无效 plugin_name");
+            }
+            const preset = Number.parseInt(process.env.INPUT_GRADIENT, 10);
+            if (!Number.isInteger(preset) || preset < 0) {
+              throw new Error("gradient_preset 必须为非负整数");
+            }
+            const tier = process.env.INPUT_TIER;
+
+            const plugin = JSON.parse(fs.readFileSync("plugin.json", "utf8"));
+            plugin.id = id;
+            plugin.name = name;
+            plugin.author = process.env.INPUT_AUTHOR.trim();
+            plugin.description = process.env.INPUT_DESC.trim();
+            plugin.repository = process.env.REPO_SLUG;
+            plugin.tier = tier;
+            plugin.icon = { ...(plugin.icon || {}), gradientPreset: preset };
+            if (tier === "declarative") {
+              delete plugin.main;
+            } else if (!plugin.main) {
+              plugin.main = "src/index.mjs";
+            }
+            fs.writeFileSync("plugin.json", JSON.stringify(plugin, null, 2) + "\n");
+
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.name = id;
+            pkg.description = plugin.description;
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+
+            const readme = [
+              `# ${name}`,
+              "",
+              plugin.description,
+              "",
+              `- 插件 ID：\`${id}\``,
+              `- 运行层级：\`${tier}\``,
+              `- 仓库：\`${process.env.REPO_SLUG}\``,
+              "",
+              "## 本地打包校验",
+              "",
+              "```bash",
+              "node scripts/pack.mjs",
+              "```",
+              ""
+            ].join("\n");
+            fs.writeFileSync("README.md", readme);
+          '
+
+      - name: Validate package
+        run: node scripts/pack.mjs --check-only
+
+      - name: Commit changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugin.json package.json README.md
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "chore: initialize plugin ${{ inputs.plugin_id }}"
+          git push origin HEAD:main

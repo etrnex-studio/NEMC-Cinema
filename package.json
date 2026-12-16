@@ -1,0 +1,15 @@
+{
+  "name": "nemc-cinema",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "NEMC Cinema — 面向网易我的世界基岩版开发者的电影级运镜导演与原生 GPU 录制插件",
+  "author": "etrnex-studio",
+  "license": "MIT",
+  "scripts": {
+    "pack": "node scripts/pack.mjs",
+    "validate": "node scripts/pack.mjs --check-only",
+    "test": "node --test scripts/test-worker.mjs",
+    "icon": "node scripts/generate-icon.mjs"
+  }
+}

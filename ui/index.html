@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NEMC Cinema Studio</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="studio-shell">
+      <!-- 1. Top Transport & Instance Status Bar -->
+      <header class="topbar">
+        <div class="topbar-group">
+          <div class="brand">
+            <span class="brand-dot" id="rec-dot"></span>
+            <span>NEMC Cinema</span>
+          </div>
+          <div class="v-sep"></div>
+          <div class="nw-select instance-select" id="select-instance" data-placeholder="无活跃游戏实例"></div>
+          <button class="btn btn-icon" id="btn-refresh-instances" title="刷新测试实例与硬件状态" aria-label="刷新">↻</button>
+          <span class="pill" id="badge-native">Hook: 未连接</span>
+          <span class="pill" id="badge-ffmpeg">FFmpeg: 检测中</span>
+          <span class="pill" id="badge-pack">Pack: 待命</span>
+        </div>
+
+        <div class="topbar-group">
+          <div class="nw-select compact" id="select-mode" data-placeholder="录制模式"></div>
+          <div class="scale-box dimmed" id="timescale-box" title="Win32 虚拟时钟倍率 (0.10x - 1.00x)">
+            <span>倍率</span>
+            <input type="range" class="nw-range" id="timescale-slider" min="0.1" max="1.0" step="0.05" value="1.0" />
+            <span class="mono" id="timescale-label">1.00x</span>
+          </div>
+          <div class="v-sep"></div>
+          <button class="btn" id="btn-preview-play" title="在游戏内实时预览运镜">▶ 预览</button>
+          <button class="btn btn-rec" id="btn-start-take" title="同步启动运镜与原生 GPU 捕获录制">● 录制 Take</button>
+          <button class="btn btn-primary" id="btn-batch-render" title="顺序批量渲染已勾选镜头">批量渲染</button>
+          <button class="btn btn-danger" id="btn-stop" title="停止预览或录制">■ 停止</button>
+        </div>
+      </header>
+
+      <!-- 2. Main 3-Column Studio Workspace -->
+      <main class="workspace">
+        <!-- Left Panel: Shots & Recording Settings -->
+        <aside class="panel left">
+          <div class="panel-tabs">
+            <button class="tab-btn active" data-left-tab="shots">镜头库</button>
+            <button class="tab-btn" data-left-tab="settings">录制设置</button>
+          </div>
+
+          <div class="panel-body" id="left-tab-shots">
+            <div class="field">
+              <label>绑定工作台项目</label>
+              <div class="nw-select sm" id="select-project" data-placeholder="全部项目（通用）"></div>
+            </div>
+            <div class="toolbar-row">
+              <button class="btn btn-sm btn-primary btn-grow" id="btn-new-shot">+ 新建镜头</button>
+              <button class="btn btn-sm" id="btn-import-json">导入</button>
+              <button class="btn btn-sm" id="btn-export-json">导出</button>
+            </div>
+            <button class="btn btn-sm" id="btn-create-dolly-zoom" title="一键生成保持主体大小恒定的希区柯克滑动变焦镜头">✦ 生成滑动变焦 (Dolly Zoom)</button>
+            <div class="shot-list" id="shot-list"></div>
+          </div>
+
+          <div class="panel-body hidden" id="left-tab-settings">
+            <div class="section-card">
+              <div class="section-title">视频与编码参数</div>
+              <div class="field">
+                <label>录制捕获后端</label>
+                <div class="nw-select sm" id="select-capture-backend" data-placeholder="自动检测 (推荐)"></div>
+              </div>
+              <div class="field">
+                <label>编码加速管线</label>
+                <div class="nw-select sm" id="select-capture-pipeline" data-placeholder="标准管道（全显卡兼容）"></div>
+              </div>
+              <div class="field">
+                <label>输出分辨率</label>
+                <div class="nw-select sm" id="select-resolution" data-placeholder="匹配游戏窗口"></div>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>目标帧率</label>
+                  <div class="nw-select sm" id="select-fps" data-placeholder="60 FPS"></div>
+                </div>
+                <div class="field">
+                  <label>视频编码器</label>
+                  <div class="nw-select sm" id="select-codec" data-placeholder="HEVC NVENC"></div>
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label for="set-crf">质量 CRF / CQ</label>
+                  <input class="input input-sm mono" type="number" id="set-crf" min="0" max="35" value="16" />
+                </div>
+                <div class="field">
+                  <label for="set-bitrate">码率 (Kbps)</label>
+                  <input class="input input-sm mono" type="number" id="set-bitrate" min="2000" max="150000" step="1000" value="24000" />
+                </div>
+              </div>
+              <div class="field">
+                <label>电影遮幅 (Letterbox)</label>
+                <div class="nw-select sm" id="select-letterbox" data-placeholder="无遮幅"></div>
+              </div>
+            </div>
+
+            <div class="section-card">
+              <div class="section-title">摄影机与场景控制</div>
+              <div class="switch-row" data-switch-row="set-hide-hud">
+                <span>录制时隐藏游戏 HUD</span>
+                <button type="button" class="nw-switch" role="switch" id="set-hide-hud" aria-checked="true"></button>
+              </div>
+              <div class="switch-row" data-switch-row="set-hide-player">
+                <span>录制时隐藏本地玩家</span>
+                <button type="button" class="nw-switch" role="switch" id="set-hide-player" aria-checked="true"></button>
+              </div>
+              <div class="switch-row" data-switch-row="set-camera-shake">
+                <span>手持呼吸感微震 (Camera Shake)</span>
+                <button type="button" class="nw-switch" role="switch" id="set-camera-shake" aria-checked="false"></button>
+              </div>
+              <div class="switch-row" data-switch-row="set-auto-anchor">
+                <span>预设自动锚定到当前机位</span>
+                <button type="button" class="nw-switch" role="switch" id="set-auto-anchor" aria-checked="true"></button>
+              </div>
+              <div class="switch-row" data-switch-row="set-zero-drop">
+                <span>零丢帧队列保护 (Zero-Drop)</span>
+                <button type="button" class="nw-switch" role="switch" id="set-zero-drop" aria-checked="true"></button>
+              </div>
+              <div class="switch-row" data-switch-row="set-exact-frame-stop">
+                <span>精确帧数自动停录（消除片尾拖尾）</span>
+                <button type="button" class="nw-switch" role="switch" id="set-exact-frame-stop" aria-checked="true"></button>
+              </div>
+              <div class="switch-row" data-switch-row="set-fast-stop">
+                <span>极速停录（分片 MP4 · 免二次搬盘）</span>
+                <button type="button" class="nw-switch" role="switch" id="set-fast-stop" aria-checked="true"></button>
+              </div>
+              <div class="field">
+                <label>锁步低帧率看门狗</label>
+                <div class="nw-select sm" id="select-watchdog-ms" data-placeholder="1500ms (推荐)"></div>
+              </div>
+              <div class="switch-row" data-switch-row="set-warmup-chunks">
+                <span>录制前预热区块与视锥（防加载弹出）</span>
+                <button type="button" class="nw-switch" role="switch" id="set-warmup-chunks" aria-checked="true"></button>
+              </div>
+              <div class="field">
+                <label>预热时长</label>
+                <div class="nw-select sm" id="select-warmup-duration" data-placeholder="标准 2.5s"></div>
+              </div>
+              <div class="switch-row" data-switch-row="set-reset-scene">
+                <span>批量渲染 Take 间重置场景</span>
+                <button type="button" class="nw-switch" role="switch" id="set-reset-scene" aria-checked="true"></button>
+              </div>
+            </div>
+
+            <div class="section-card">
+              <div class="section-title">
+                <span>成片存储位置</span>
+                <button class="btn btn-sm" id="btn-open-takes-dir-settings">打开目录</button>
+              </div>
+              <div class="storage-path-box" id="takes-dir-path">初始化中...</div>
+              <div class="field">
+                <label for="set-ffmpeg-path">FFmpeg 路径覆写（留空自动检测）</label>
+                <input class="input input-sm mono" type="text" id="set-ffmpeg-path" placeholder="自动从 PATH / sharedDir 检测" />
+              </div>
+              <button class="btn btn-sm btn-primary" id="btn-save-settings">保存配置</button>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Center Dual Viewport -->
+        <section class="center-area">
+          <div class="viewport-header">
+            <div class="topbar-group">
+              <span class="shot-header-title" id="active-shot-title">未选择镜头</span>
+              <span class="pill plain" id="active-shot-stats">0 帧 · 0.0s</span>
+              <button class="btn btn-sm" id="btn-anchor-shot" title="将当前镜头轨迹与注视点平移至玩家当前位置">◎ 锚定机位</button>
+              <button class="btn btn-sm" id="btn-warmup-shot" title="预加载沿途区块并扫描视锥缓存，防止录制时区块弹出">⚡ 预热区块</button>
+            </div>
+            <div class="segmented" id="viewport-mode-group">
+              <button class="active" data-vp-mode="split">双视口</button>
+              <button data-vp-mode="spline">2D 轨迹</button>
+              <button data-vp-mode="media">成片与 Take</button>
+            </div>
+          </div>
+
+          <div class="viewport-split" id="viewport-split">
+            <!-- Left/Top: 2D Top-Down Spline Trajectory Canvas -->
+            <div class="viewport-pane" id="pane-spline">
+              <div class="canvas-wrap">
+                <canvas id="spline-canvas"></canvas>
+                <div class="hud-overlay" id="spline-hud">T: 0.00s | POS: 0.0, 68.0, 0.0
+ROT: 0.0°, 0.0°, 0.0° | FOV: 70°</div>
+                <div class="hud-legend">拖拽关键帧调整 X/Z · 滚轮缩放 · 右键平移</div>
+              </div>
+            </div>
+
+            <!-- Right/Bottom: Embedded nw-media:// Video Player & Take Gallery -->
+            <div class="viewport-pane" id="pane-media">
+              <div class="media-pane">
+                <div class="video-stage">
+                  <video id="take-video" controls playsinline class="hidden"></video>
+                  <div class="video-empty" id="take-video-empty">
+                    尚无播放中的成片 Take<br />点击顶部「● 录制 Take」或在下方选择历史成片预览
+                  </div>
+                </div>
+                <div class="section-title">
+                  <span>Take 成片库</span>
+                  <div class="topbar-group">
+                    <span class="section-sub" id="take-count">0 条</span>
+                    <button class="btn btn-sm" id="btn-open-takes-dir" title="在资源管理器中打开成片文件夹">打开成片目录</button>
+                  </div>
+                </div>
+                <div class="take-gallery" id="take-gallery"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Panel: Keyframe & Cue Inspector -->
+        <aside class="panel right">
+          <div class="panel-tabs">
+            <button class="tab-btn active" data-right-tab="keyframe">关键帧检查器</button>
+            <button class="tab-btn" data-right-tab="cue">Cue 事件</button>
+          </div>
+
+          <div class="panel-body" id="right-tab-keyframe">
+            <div class="toolbar-row">
+              <button class="btn btn-sm btn-primary btn-grow" id="btn-capture-pose">捕获游戏机位</button>
+              <button class="btn btn-sm" id="btn-add-kf">+ 关键帧</button>
+            </div>
+
+            <div class="section-card">
+              <div class="section-title">
+                <span>实时镜头 FOV 与伪正交</span>
+                <span class="section-sub" id="live-fov-label">70°</span>
+              </div>
+              <div class="lens-chips" id="fov-preset-chips">
+                <button type="button" class="chip-btn" data-fov-preset="110" title="超广角 110°">110°</button>
+                <button type="button" class="chip-btn" data-fov-preset="90" title="广角 90°">90°</button>
+                <button type="button" class="chip-btn active" data-fov-preset="70" title="标准 70°">70°</button>
+                <button type="button" class="chip-btn" data-fov-preset="50" title="电影 50°">50°</button>
+                <button type="button" class="chip-btn" data-fov-preset="30" title="长焦/伪正交 30°">30°</button>
+              </div>
+              <div class="fov-live-row">
+                <input type="range" class="nw-range" id="live-fov-slider" min="30" max="110" step="1" value="70" />
+                <button type="button" class="btn btn-sm" id="btn-reset-fov">重置</button>
+              </div>
+              <div class="switch-row" data-switch-row="sw-ortho-mode">
+                <span>正交 / 等轴测视图 (长焦 30°)</span>
+                <button type="button" class="nw-switch" role="switch" id="sw-ortho-mode" aria-checked="false"></button>
+              </div>
+              <div class="grid-2">
+                <button type="button" class="btn btn-sm" id="btn-ortho-iso">等轴测 45°/35°</button>
+                <button type="button" class="btn btn-sm" id="btn-ortho-top">顶视蓝图 89°</button>
+              </div>
+            </div>
+
+            <div class="section-card" id="kf-inspector-form">
+              <div class="section-title">
+                <span>关键帧参数</span>
+                <span class="section-sub" id="kf-id-label">--</span>
+              </div>
+              <div class="grid-3">
+                <div class="field">
+                  <label for="kf-t">时间 (s)</label>
+                  <input class="input input-sm mono" type="number" step="0.1" min="0" id="kf-t" />
+                </div>
+                <div class="field">
+                  <label for="kf-dwell">停留 (s)</label>
+                  <input class="input input-sm mono" type="number" step="0.1" min="0" id="kf-dwell" />
+                </div>
+                <div class="field">
+                  <label for="kf-fov">FOV (°)</label>
+                  <input class="input input-sm mono" type="number" step="1" min="30" max="110" id="kf-fov" />
+                </div>
+              </div>
+
+              <div class="section-title">位置 Position</div>
+              <div class="grid-3">
+                <div class="axis-field">
+                  <span class="axis-tag">X</span>
+                  <input class="input input-sm mono" type="number" step="0.25" id="kf-x" />
+                </div>
+                <div class="axis-field">
+                  <span class="axis-tag">Y</span>
+                  <input class="input input-sm mono" type="number" step="0.25" id="kf-y" />
+                </div>
+                <div class="axis-field">
+                  <span class="axis-tag">Z</span>
+                  <input class="input input-sm mono" type="number" step="0.25" id="kf-z" />
+                </div>
+              </div>
+
+              <div class="section-title">姿态 Rotation</div>
+              <div class="grid-3">
+                <div class="axis-field">
+                  <span class="axis-tag">Pitch</span>
+                  <input class="input input-sm mono" type="number" step="1" id="kf-pitch" />
+                </div>
+                <div class="axis-field">
+                  <span class="axis-tag">Yaw</span>
+                  <input class="input input-sm mono" type="number" step="1" id="kf-yaw" />
+                </div>
+                <div class="axis-field">
+                  <span class="axis-tag">Roll</span>
+                  <input class="input input-sm mono" type="number" step="0.5" id="kf-roll" />
+                </div>
+              </div>
+
+              <div class="field">
+                <label>缓动曲线 Easing</label>
+                <div class="nw-select sm" id="select-kf-easing" data-placeholder="smoothstep"></div>
+              </div>
+              <canvas class="easing-canvas" id="easing-canvas"></canvas>
+
+              <div class="switch-row" data-switch-row="kf-lookat-enabled">
+                <span>启用注视目标 (Look-At)</span>
+                <button type="button" class="nw-switch" role="switch" id="kf-lookat-enabled" aria-checked="false"></button>
+              </div>
+              <div class="grid-3 hidden" id="kf-lookat-fields">
+                <div class="axis-field">
+                  <span class="axis-tag">Target X</span>
+                  <input class="input input-sm mono" type="number" step="0.5" id="kf-lx" />
+                </div>
+                <div class="axis-field">
+                  <span class="axis-tag">Target Y</span>
+                  <input class="input input-sm mono" type="number" step="0.5" id="kf-ly" />
+                </div>
+                <div class="axis-field">
+                  <span class="axis-tag">Target Z</span>
+                  <input class="input input-sm mono" type="number" step="0.5" id="kf-lz" />
+                </div>
+              </div>
+
+              <div class="toolbar-row">
+                <button class="btn btn-sm btn-primary btn-grow" id="btn-apply-kf">应用修改</button>
+                <button class="btn btn-sm" id="btn-seek-kf">定位</button>
+                <button class="btn btn-sm btn-danger" id="btn-delete-kf">删除</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-body hidden" id="right-tab-cue">
+            <div class="toolbar-row">
+              <button class="btn btn-sm btn-primary btn-grow" id="btn-add-cue">+ 在当前时间添加 Cue</button>
+            </div>
+
+            <div class="section-card" id="cue-inspector-form">
+              <div class="section-title">
+                <span>Cue 事件参数</span>
+                <span class="section-sub" id="cue-id-label">--</span>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label for="cue-t">触发时间 (s)</label>
+                  <input class="input input-sm mono" type="number" step="0.1" min="0" id="cue-t" />
+                </div>
+                <div class="field">
+                  <label>事件类型</label>
+                  <div class="nw-select sm" id="select-cue-type" data-placeholder="time"></div>
+                </div>
+              </div>
+              <div class="field">
+                <label for="cue-payload">Payload (JSON)</label>
+                <input class="input input-sm mono" type="text" id="cue-payload" placeholder='{"value": 1000}' />
+              </div>
+              <div class="toolbar-row">
+                <button class="btn btn-sm btn-primary btn-grow" id="btn-apply-cue">保存 Cue</button>
+                <button class="btn btn-sm" id="btn-run-cue">触发</button>
+                <button class="btn btn-sm btn-danger" id="btn-delete-cue">删除</button>
+              </div>
+            </div>
+
+            <div class="section-card">
+              <div class="section-title">当前镜头 Cue 列表</div>
+              <div id="cue-list" class="shot-list"></div>
+            </div>
+          </div>
+        </aside>
+      </main>
+
+      <!-- 3. Bottom Multi-Track Interactive Timeline -->
+      <section class="timeline-dock">
+        <div class="timeline-bar">
+          <div class="topbar-group">
+            <span class="timecode" id="timeline-timecode">00:00.00 / 00:00.00</span>
+            <button class="btn btn-sm" id="btn-tl-start" title="跳回起点">|&lt;</button>
+            <button class="btn btn-sm" id="btn-tl-play" title="本地时间轴预览">▶ / ❚❚</button>
+            <button class="btn btn-sm" id="btn-tl-push" title="将当前镜头同步推送到游戏">同步到游戏</button>
+            <div class="nw-select sm compact" id="select-shot-interp" data-placeholder="Catmull-Rom"></div>
+          </div>
+          <div class="topbar-group">
+            <span class="section-sub">缩放</span>
+            <input type="range" class="nw-range" id="timeline-zoom" min="40" max="260" step="10" value="90" style="width:92px" />
+            <button class="btn btn-sm" id="btn-tl-add-kf">+ 关键帧</button>
+            <button class="btn btn-sm" id="btn-tl-add-cue">+ Cue</button>
+          </div>
+        </div>
+        <div class="timeline-canvas-wrap">
+          <canvas id="timeline-canvas"></canvas>
+        </div>
+      </section>
+
+      <!-- 4. Status Footer -->
+      <footer class="statusbar">
+        <span class="status-msg" id="status-message">NEMC Cinema Studio 已就绪，正在同步工作进程状态...</span>
+        <div class="progress-inline hidden" id="status-progress-wrap">
+          <span class="mono" id="status-progress-text">0%</span>
+          <div class="progress-track">
+            <div class="progress-fill" id="status-progress-fill"></div>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <!-- Floating Popover Portal & Toast Stack -->
+    <div class="nw-popover-root" id="nw-popover-root"></div>
+    <div class="toast-stack" id="toast-stack"></div>
+
+    <!-- JSON Import/Export Modal -->
+    <div class="modal-backdrop hidden" id="json-modal">
+      <div class="modal-card">
+        <div class="section-title">
+          <span id="json-modal-title">镜头 JSON</span>
+          <button class="icon-btn" id="btn-close-modal" aria-label="关闭">✕</button>
+        </div>
+        <textarea id="json-modal-text" spellcheck="false"></textarea>
+        <div class="toolbar-row" style="justify-content:flex-end">
+          <button class="btn btn-sm" id="btn-copy-json">复制</button>
+          <button class="btn btn-sm btn-primary" id="btn-confirm-import">确认导入</button>
+          <button class="btn btn-sm" id="btn-cancel-modal">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

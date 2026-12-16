@@ -1,0 +1,18 @@
+{
+    "namespace": "cinema_blank_hud",
+    "main": {
+        "type": "screen",
+        "is_showing_menu": true,
+        "render_game_behind": true,
+        "render_only_when_topmost": true,
+        "force_render_below": false,
+        "absorbs_input": false,
+        "always_accepts_input": false,
+        "should_steal_mouse": false,
+        "is_modal": false,
+        "low_frequency_rendering": false,
+        "send_telemetry": false,
+        "close_on_player_hurt": false,
+        "controls": []
+    }
+}

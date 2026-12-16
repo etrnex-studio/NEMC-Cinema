@@ -1,0 +1,114 @@
+name: Sync Market Registry
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "要同步的 Release Tag（留空则使用 latest）"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check REGISTRY_TOKEN
+        id: check
+        env:
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$REGISTRY_TOKEN" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "未配置 secrets.REGISTRY_TOKEN，跳过自动同步市场索引。"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout plugin repo
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: plugin-repo
+
+      - name: Checkout market registry repo
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: etrnex-studio/NEMC-Dev-Workbench-Plugins
+          token: ${{ secrets.REGISTRY_TOKEN }}
+          path: registry-repo
+
+      - name: Update registry manifest entry
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          REPO_SLUG: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            (async () => {
+              const plugin = JSON.parse(fs.readFileSync("plugin-repo/plugin.json", "utf8"));
+              const tag = process.env.INPUT_TAG || process.env.EVENT_TAG || `v${plugin.version}`;
+              const apiUrl = `https://api.github.com/repos/${process.env.REPO_SLUG}/releases/tags/${encodeURIComponent(tag)}`;
+              const res = await fetch(apiUrl, {
+                headers: {
+                  Accept: "application/vnd.github+json",
+                  "User-Agent": "nemcwb-sync-registry"
+                }
+              });
+              if (!res.ok) throw new Error("获取 Release 失败: HTTP " + res.status);
+              const rel = await res.json();
+              const asset = (rel.assets || []).find((a) => a.name.endsWith(".nwplugin"));
+              if (!asset) throw new Error("Release 中未找到 .nwplugin 资产");
+              let sha256 = "";
+              if (typeof asset.digest === "string" && asset.digest.startsWith("sha256:")) {
+                sha256 = asset.digest.slice(7).toLowerCase();
+              } else {
+                const shaAsset = (rel.assets || []).find((a) => a.name.endsWith(".sha256"));
+                if (!shaAsset) throw new Error("Release 中未找到 .sha256 资产");
+                const shaText = await (await fetch(shaAsset.browser_download_url)).text();
+                sha256 = shaText.trim().split(/\s+/)[0].toLowerCase();
+              }
+              const entry = {
+                id: plugin.id,
+                name: plugin.name,
+                version: plugin.version,
+                description: plugin.description || "",
+                author: plugin.author || "",
+                repository: process.env.REPO_SLUG,
+                releaseTag: rel.tag_name,
+                downloadUrl: asset.browser_download_url,
+                sha256,
+                tier: plugin.tier,
+                permissions: plugin.permissions || [],
+                trustLevel: "community"
+              };
+              if (plugin.icon && plugin.icon.path) {
+                entry.iconUrl = `https://raw.githubusercontent.com/${process.env.REPO_SLUG}/main/${plugin.icon.path}`;
+              }
+              const outFile = path.join("registry-repo", "manifests", `${plugin.id}.json`);
+              fs.mkdirSync(path.dirname(outFile), { recursive: true });
+              fs.writeFileSync(outFile, JSON.stringify(entry, null, 2) + "\n");
+              console.log("Updated manifest:", outFile);
+            })();
+          '
+
+      - name: Commit or open PR
+        if: steps.check.outputs.enabled == 'true'
+        working-directory: registry-repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add manifests/
+          if git diff --cached --quiet; then
+            echo "Manifest unchanged."
+            exit 0
+          fi
+          git commit -m "chore(registry): update plugin manifest"
+          git push origin HEAD:main

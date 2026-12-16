@@ -1,0 +1,75 @@
+name: Release Plugin
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  validate-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate plugin manifest
+        shell: pwsh
+        run: node scripts/pack.mjs --check-only
+
+      - name: Run Director Pack unit tests
+        shell: pwsh
+        run: python -B packs/tests/test_cinema_director.py
+
+      - name: Run Worker unit tests
+        shell: pwsh
+        run: node --test scripts/test-worker.mjs
+
+      - name: Pack plugin archive
+        shell: pwsh
+        run: |
+          node scripts/pack.mjs
+          Get-ChildItem dist/
+
+      - name: Verify archive and checksum
+        shell: pwsh
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const manifest = JSON.parse(fs.readFileSync("plugin.json", "utf8"));
+            const name = `${manifest.id}-${manifest.version}.nwplugin`;
+            const filePath = `dist/${name}`;
+            const shaPath = `dist/${name}.sha256`;
+            if (!fs.existsSync(filePath) || !fs.existsSync(shaPath)) {
+              throw new Error("Missing archive artifact: " + filePath);
+            }
+            const actual = crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+            const recorded = fs.readFileSync(shaPath, "utf8").trim().split(/\s+/)[0];
+            if (actual !== recorded) {
+              throw new Error(`SHA256 mismatch: ${actual} !== ${recorded}`);
+            }
+            console.log("Verified:", name, actual);
+          '
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.nwplugin
+            dist/*.nwplugin.sha256
+          generate_release_notes: true

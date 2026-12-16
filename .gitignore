@@ -1,0 +1,15 @@
+node_modules/
+dist/
+native/build/
+.idea/
+.vscode/
+__pycache__/
+*.pyc
+*.pyo
+*.obj
+*.pdb
+*.ilk
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
