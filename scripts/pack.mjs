@@ -191,6 +191,11 @@ function validateManifest(manifest) {
     })
   }
 
+  const mem = manifest.resources?.memoryMb
+  if (mem !== undefined && (!Number.isInteger(mem) || mem < 64 || mem > 256)) {
+    errors.push('resources.memoryMb 必须为 64..256 的整数')
+  }
+
   const packs = manifest.contributes?.packs
   if (Array.isArray(packs)) {
     packs.forEach((pack, idx) => {
@@ -240,6 +245,32 @@ function validateManifest(manifest) {
             }
           }
         }
+      }
+      if (Array.isArray(mcdk.variants)) {
+        mcdk.variants.forEach((variant, vIdx) => {
+          const vp = `contributes.mcdk.variants[${vIdx}]`
+          if (!variant || typeof variant !== 'object' || !variant.dllPath) {
+            errors.push(`${vp} 必须包含 dllPath`)
+            return
+          }
+          if (!isSafeRelPath(variant.dllPath) || !variant.dllPath.toLowerCase().endsWith('.dll')) {
+            errors.push(`${vp}.dllPath 必须指向安全的相对 .dll 文件路径`)
+            return
+          }
+          const fullVarDll = join(ROOT, variant.dllPath)
+          if (!existsSync(fullVarDll)) {
+            errors.push(`找不到 MCDK 变体 DLL：${variant.dllPath}`)
+          } else if (variant.sha256 !== undefined) {
+            if (typeof variant.sha256 !== 'string' || !SHA256_RE.test(variant.sha256)) {
+              errors.push(`${vp}.sha256 必须为 64 位小写十六进制字符串`)
+            } else {
+              const actualVar = sha256File(fullVarDll)
+              if (actualVar !== variant.sha256) {
+                errors.push(`${vp}.sha256 与 DLL 实际哈希不匹配（期望 ${actualVar}）`)
+              }
+            }
+          }
+        })
       }
     }
   }

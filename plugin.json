@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "id": "nemc-cinema",
   "name": "NEMC Cinema",
-  "version": "0.2.0",
-  "description": "面向网易我的世界基岩版开发者的电影级运镜导演与原生 GPU 无黄框录制插件：可视化时间轴、Catmull-Rom 样条、Cue 事件、慢动作/逐帧虚拟时钟与批量渲染。",
+  "version": "0.4.0",
+  "description": "面向网易我的世界基岩版开发者的电影级运镜导演与原生 GPU 无黄框录制插件：可视化时间轴、Catmull-Rom 样条、FMOD Master DSP 无损直采与逐帧 NRT 1:1 音画锁步（自动回退 WASAPI 进程回环）、游戏内 3D 场景特效、离屏 HTML/JSON-UI 叠层合成、Clean Plate 双轨输出与批量渲染。",
   "author": "etrnex-studio",
   "license": "MIT",
   "repository": "etrnex-studio/NEMC-Cinema",
@@ -28,6 +28,13 @@
     "onMcpTool:list_shots",
     "onMcpTool:save_shot",
     "onMcpTool:delete_shot",
+    "onMcpTool:save_overlay",
+    "onMcpTool:delete_overlay",
+    "onMcpTool:list_groups",
+    "onMcpTool:save_group",
+    "onMcpTool:delete_group",
+    "onMcpTool:toggle_3d_path",
+    "onMcpTool:focus_keyframe",
     "onMcpTool:capture_keyframe",
     "onMcpTool:anchor_shot_to_player",
     "onMcpTool:set_camera_lens",
@@ -47,10 +54,11 @@
     "fs:project-read",
     "fs:data",
     "ui:webview",
+    "ui:offscreen-renderer",
     "mcp:tools"
   ],
   "resources": {
-    "memoryMb": 192
+    "memoryMb": 256
   },
   "contributes": {
     "commands": [
@@ -129,7 +137,7 @@
         {
           "arch": "x64",
           "dllPath": "native/win-x64/nemc_cinema_mcdk.dll",
-          "sha256": "86949e318ac42eb2809e3118d8ca6be0db1c91836a1dfe87bb4cefdce12d8441"
+          "sha256": "d94b6bf4c1ebb43c8c4e67a469f1cccca124bbd6002f765d0ca808a1840bc602"
         }
       ],
       "defaultConfig": {
@@ -154,7 +162,7 @@
         "gfx_vsync": 0,
         "gfx_max_framerate": 0
       },
-      "sha256": "86949e318ac42eb2809e3118d8ca6be0db1c91836a1dfe87bb4cefdce12d8441"
+      "sha256": "d94b6bf4c1ebb43c8c4e67a469f1cccca124bbd6002f765d0ca808a1840bc602"
     },
     "mcpTools": [
       {
@@ -179,6 +187,140 @@
             "projectId": {
               "type": "string",
               "description": "可选的工作台项目 ID，仅返回绑定该项目或通用的镜头。"
+            },
+            "groupId": {
+              "type": "string",
+              "description": "可选镜头分组 ID，仅返回指定分组内的镜头。"
+            },
+            "tag": {
+              "type": "string",
+              "description": "可选标签筛选词，仅返回包含该标签的镜头。"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "list_groups",
+        "title": "列出 Cinema 镜头分组",
+        "description": "列出所有镜头分组（如按第一幕/第二幕组织），可按项目 ID 筛选。",
+        "risk": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "projectId": {
+              "type": "string",
+              "description": "可选的工作台项目 ID。"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "save_group",
+        "title": "新建或更新镜头分组",
+        "description": "新建或更新一个镜头分组（名称、色标与排序）并实时同步到导演室侧边栏。",
+        "risk": "local",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "可选分组 ID；存在则原地更新，留空自动生成。"
+            },
+            "name": {
+              "type": "string",
+              "description": "分组名称（例如「第一幕 · 产线改造」）。"
+            },
+            "color": {
+              "type": "string",
+              "description": "可选十六进制色标（如 #5b9bff）。"
+            },
+            "projectId": {
+              "type": "string",
+              "description": "可选绑定的工作台项目 ID。"
+            },
+            "order": {
+              "type": "number",
+              "description": "可选分组排序权重（越小越靠前）。"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "delete_group",
+        "title": "删除镜头分组",
+        "description": "删除指定镜头分组（原组内镜头不会被删除，自动保留在未分组列表）。",
+        "risk": "local",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "groupId": {
+              "type": "string",
+              "description": "要删除的镜头分组 ID。"
+            }
+          },
+          "required": [
+            "groupId"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "toggle_3d_path",
+        "title": "开关游戏内 3D 镜头轨道与视锥预览",
+        "description": "在游戏世界内实时绘制或隐藏当前镜头的 3D 样条轨迹、关键帧节点标签、Look-At 视线与相机视锥体（开录时自动隐藏绝不穿帮）。",
+        "risk": "local",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "instanceId": {
+              "type": "string",
+              "description": "目标测试实例 ID（留空自动选择当前就绪实例）。"
+            },
+            "shotId": {
+              "type": "string",
+              "description": "要展示 3D 轨道的镜头 ID（留空使用当前选中镜头）。"
+            },
+            "enabled": {
+              "type": "boolean",
+              "description": "true 显示游戏内 3D 轨道与视锥，false 隐藏。"
+            },
+            "selectedKfIndex": {
+              "type": "number",
+              "description": "高亮显示视锥体的关键帧序号（从 0 开始，默认 0）。"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "focus_keyframe",
+        "title": "游戏相机直飞对齐指定关键帧",
+        "description": "立即将游戏内摄影机锁定对齐至指定关键帧的精确位置、朝向与 FOV，便于所见即所得微调构图。",
+        "risk": "local",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "instanceId": {
+              "type": "string",
+              "description": "目标测试实例 ID（留空自动选择当前就绪实例）。"
+            },
+            "shotId": {
+              "type": "string",
+              "description": "镜头 ID（留空使用当前选中镜头）。"
+            },
+            "keyframeId": {
+              "type": "string",
+              "description": "目标关键帧 ID（优先于 keyframeIndex）。"
+            },
+            "keyframeIndex": {
+              "type": "number",
+              "description": "目标关键帧序号（从 0 开始，未传 keyframeId 时使用）。"
             }
           },
           "additionalProperties": false
@@ -207,6 +349,29 @@
             "projectId": {
               "type": "string",
               "description": "可选绑定的工作台项目 ID。"
+            },
+            "groupId": {
+              "type": "string",
+              "description": "可选所属镜头分组 ID。"
+            },
+            "order": {
+              "type": "number",
+              "description": "可选组内排序权重。"
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "可选镜头标签列表。"
+            },
+            "notes": {
+              "type": "string",
+              "description": "可选导演备注说明。"
+            },
+            "constantSpeed": {
+              "type": "boolean",
+              "description": "是否启用等速弧长重参数化运镜（默认 false，开启后自动消除关键帧间距不均导致的顿挫）。"
             },
             "interpolation": {
               "type": "string",
@@ -251,7 +416,7 @@
                   },
                   "easing": {
                     "type": "string",
-                    "description": "缓动曲线名称（默认 smoothstep）。"
+                    "description": "缓动曲线名称：支持 linear、step、smoothstep、smootherstep、easeIn/Out/InOut + Sine/Quad/Cubic/Quart/Quint/Expo/Circ/Back、CSS 别名（ease/ease-in-out）及 cubicBezier(x1,y1,x2,y2)（默认 smoothstep）。"
                   },
                   "dwell": {
                     "type": "number",
@@ -286,11 +451,61 @@
                   },
                   "type": {
                     "type": "string",
-                    "description": "事件类型（time、weather、command、fov、camera_fx、event、scene_snapshot、scene_restore）。"
+                    "description": "事件类型（time、weather、command、fov、camera_fx、sound、vfx_box、vfx_beam、block_anim、vfx_clear、event、scene_snapshot、scene_restore）。"
                   },
                   "payload": {
                     "type": "object",
                     "description": "事件参数对象。"
+                  }
+                }
+              }
+            },
+            "overlays": {
+              "type": "array",
+              "description": "可选后期叠层列表（支持 HTML 离屏标题/标注、JSON UI Engine 界面节点隔离渲染及静态透明图片）。",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "可选叠层 ID。"
+                  },
+                  "name": {
+                    "type": "string",
+                    "description": "叠层名称。"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "html",
+                      "jsonui",
+                      "image"
+                    ],
+                    "description": "叠层类型：html（商业级 HTML/CSS/SVG 模板或自定义 HTML）、jsonui（JSON UI Engine 渲染）或 image（透明 PNG 图片）。"
+                  },
+                  "inT": {
+                    "type": "number",
+                    "description": "入场时间（秒）。"
+                  },
+                  "outT": {
+                    "type": "number",
+                    "description": "退场时间（秒）。"
+                  },
+                  "zIndex": {
+                    "type": "number",
+                    "description": "层级顺序（数值越大越靠上）。"
+                  },
+                  "opacity": {
+                    "type": "number",
+                    "description": "不透明度（0 到 1）。"
+                  },
+                  "anchor": {
+                    "type": "object",
+                    "description": "定位锚点配置（screen 屏幕百分比或 world 三维世界坐标跟随投影）。"
+                  },
+                  "source": {
+                    "type": "object",
+                    "description": "叠层源配置（模板名、标题、副标题、JSON UI 路径与 isolateNodePath 等）。"
                   }
                 }
               }
@@ -491,6 +706,10 @@
               "type": "number",
               "description": "沿样条采样的预热视点数量（默认 8）。"
             },
+            "sweepFov": {
+              "type": "number",
+              "description": "预热扫描时使用的广角视野 FOV（度，默认 105，范围 60–110）。"
+            },
             "keepLocked": {
               "type": "boolean",
               "description": "预热结束后是否保持锁定在 t=0 机位以无缝衔接录制（默认 false）。"
@@ -611,8 +830,84 @@
             "watchdogMs": {
               "type": "number",
               "description": "锁步模式低帧率看门狗超时阈值（毫秒，默认 1500，范围 100–15000；重光影场景可设为 3000 或 5000）。"
+            },
+            "recordAudio": {
+              "type": "boolean",
+              "description": "是否同步录制游戏音频（支持实时 FMOD 无损直采与逐帧锁步 FMOD NRT 单遍无损采集，默认 true）。"
+            },
+            "audioProcessOnly": {
+              "type": "boolean",
+              "description": "是否仅隔离采集 Minecraft 进程树音频（排除其他软件杂音，默认 true）。"
+            },
+            "audioExportMode": {
+              "type": "string",
+              "enum": [
+                "muxed",
+                "multi_track",
+                "stems",
+                "both"
+              ],
+              "description": "音轨导出模式：muxed（混音直出）、multi_track（MP4 多音轨流）、stems（分离音轨目录）或 both（成品+分轨双出，默认）。"
+            },
+            "bgmPath": {
+              "type": "string",
+              "description": "可选外置背景音乐文件绝对路径（支持 WAV/MP3/FLAC）。"
+            },
+            "bgmGainDb": {
+              "type": "number",
+              "description": "外置背景音乐增益分贝（默认 -6 dB）。"
+            },
+            "exportCleanPlate": {
+              "type": "boolean",
+              "description": "当镜头包含后期叠层时，是否同时保留无叠层纯净底片（_clean.mp4，默认 true）。"
             }
           },
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "save_overlay",
+        "title": "新增或更新镜头叠层",
+        "description": "向指定镜头添加或更新后期叠层元素（支持 HTML 商业级模板/自定义代码、JSON UI Engine 界面隔离渲染与 3D 坐标跟随标注），立即同步至导演室时间轴。",
+        "risk": "local",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "shotId": {
+              "type": "string",
+              "description": "目标镜头 ID（留空使用当前选中镜头）。"
+            },
+            "overlay": {
+              "type": "object",
+              "description": "叠层对象（包含 id、name、type、inT、outT、zIndex、opacity、anchor、source）。"
+            }
+          },
+          "required": [
+            "overlay"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "delete_overlay",
+        "title": "删除镜头叠层",
+        "description": "从指定镜头中删除一条后期叠层元素，并同步刷新导演室界面。",
+        "risk": "local",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "shotId": {
+              "type": "string",
+              "description": "目标镜头 ID（留空使用当前选中镜头）。"
+            },
+            "overlayId": {
+              "type": "string",
+              "description": "要删除的叠层 ID。"
+            }
+          },
+          "required": [
+            "overlayId"
+          ],
           "additionalProperties": false
         }
       },
