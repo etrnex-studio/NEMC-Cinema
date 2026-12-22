@@ -31,7 +31,8 @@
             <span class="mono" id="timescale-label">1.00x</span>
           </div>
           <div class="v-sep"></div>
-          <button class="btn" id="btn-preview-play" title="在游戏内实时预览运镜">▶ 预览</button>
+          <button class="btn" id="btn-preview-play" title="从 t=0 开始在游戏内实时预览运镜（含首帧延迟锚定与置前）">▶ 从头预览</button>
+          <button class="btn" id="btn-preview-here" title="从当前时间轴游标位置开始预览运镜">▶ 此处</button>
           <button class="btn btn-rec" id="btn-start-take" title="同步启动运镜与原生 GPU 捕获录制">● 录制 Take</button>
           <button class="btn btn-primary" id="btn-batch-render" title="顺序批量渲染已勾选镜头">批量渲染</button>
           <button class="btn btn-danger" id="btn-stop" title="停止预览或录制">■ 停止</button>
@@ -52,12 +53,19 @@
               <label>绑定工作台项目</label>
               <div class="nw-select sm" id="select-project" data-placeholder="全部项目（通用）"></div>
             </div>
+            <div class="field">
+              <input class="input input-sm" type="text" id="shot-search" placeholder="搜索镜头名称 / 标签..." />
+            </div>
             <div class="toolbar-row">
-              <button class="btn btn-sm btn-primary btn-grow" id="btn-new-shot">+ 新建镜头</button>
+              <button class="btn btn-sm btn-primary btn-grow" id="btn-new-shot">+ 镜头</button>
+              <button class="btn btn-sm" id="btn-new-group" title="新建镜头分组文件夹">+ 分组</button>
               <button class="btn btn-sm" id="btn-import-json">导入</button>
               <button class="btn btn-sm" id="btn-export-json">导出</button>
             </div>
-            <button class="btn btn-sm" id="btn-create-dolly-zoom" title="一键生成保持主体大小恒定的希区柯克滑动变焦镜头">✦ 生成滑动变焦 (Dolly Zoom)</button>
+            <div class="grid-2">
+              <button class="btn btn-sm" id="btn-create-dolly-zoom" title="一键生成保持主体大小恒定的希区柯克滑动变焦镜头">✦ 滑动变焦</button>
+              <button class="btn btn-sm" id="btn-create-orbit-helix" title="围绕当前注视点一键生成 360° 螺旋上升环绕镜头">✦ 螺旋环绕</button>
+            </div>
             <div class="shot-list" id="shot-list"></div>
           </div>
 
@@ -112,6 +120,10 @@
                 <span>录制时隐藏本地玩家</span>
                 <button type="button" class="nw-switch" role="switch" id="set-hide-player" aria-checked="true"></button>
               </div>
+              <div class="switch-row" data-switch-row="set-follow-player">
+                <span>隐身玩家跟随相机（防 16 格音效衰减）</span>
+                <button type="button" class="nw-switch" role="switch" id="set-follow-player" aria-checked="true"></button>
+              </div>
               <div class="switch-row" data-switch-row="set-camera-shake">
                 <span>手持呼吸感微震 (Camera Shake)</span>
                 <button type="button" class="nw-switch" role="switch" id="set-camera-shake" aria-checked="false"></button>
@@ -148,18 +160,67 @@
                 <span>批量渲染 Take 间重置场景</span>
                 <button type="button" class="nw-switch" role="switch" id="set-reset-scene" aria-checked="true"></button>
               </div>
+              <div class="switch-row" data-switch-row="set-auto-focus">
+                <span>预览时自动置前游戏窗口</span>
+                <button type="button" class="nw-switch" role="switch" id="set-auto-focus" aria-checked="true"></button>
+              </div>
+              <div class="field">
+                <label>预览起步缓冲时长 (Lead-In)</label>
+                <div class="nw-select sm" id="select-preview-lead-in" data-placeholder="0.15s (推荐)"></div>
+              </div>
+              <div class="switch-row" data-switch-row="set-export-meta">
+                <span>导出逐帧相机元数据 (.meta.json)</span>
+                <button type="button" class="nw-switch" role="switch" id="set-export-meta" aria-checked="true"></button>
+              </div>
+              <div class="switch-row" data-switch-row="set-grab-thumbs">
+                <span>捕获机位时抓取关键帧缩略图</span>
+                <button type="button" class="nw-switch" role="switch" id="set-grab-thumbs" aria-checked="true"></button>
+              </div>
             </div>
 
             <div class="section-card">
               <div class="section-title">
-                <span>成片存储位置</span>
-                <button class="btn btn-sm" id="btn-open-takes-dir-settings">打开目录</button>
+                <span>成片输出目录（统一独立建夹）</span>
+                <div class="topbar-group">
+                  <button class="btn btn-sm" id="btn-reset-output-dir" title="恢复默认插件数据目录">默认</button>
+                  <button class="btn btn-sm" id="btn-open-takes-dir-settings">打开目录</button>
+                </div>
+              </div>
+              <div class="field">
+                <input class="input input-sm mono" type="text" id="set-output-dir" placeholder="留空使用默认插件 takes 目录" />
               </div>
               <div class="storage-path-box" id="takes-dir-path">初始化中...</div>
               <div class="field">
                 <label for="set-ffmpeg-path">FFmpeg 路径覆写（留空自动检测）</label>
                 <input class="input input-sm mono" type="text" id="set-ffmpeg-path" placeholder="自动从 PATH / sharedDir 检测" />
               </div>
+
+              <div class="section-title" style="margin-top:8px">音频采集与叠层导出</div>
+              <div class="switch-row" data-switch-row="set-record-audio">
+                <span>录制游戏音频（FMOD 无损直采 / 逐帧 NRT 锁步）</span>
+                <button type="button" class="nw-switch" role="switch" id="set-record-audio" aria-checked="true"></button>
+              </div>
+              <div class="switch-row" data-switch-row="set-audio-process-only">
+                <span>仅采集 Minecraft 进程（屏蔽杂音）</span>
+                <button type="button" class="nw-switch" role="switch" id="set-audio-process-only" aria-checked="true"></button>
+              </div>
+              <div class="field">
+                <label>音轨导出模式</label>
+                <div class="nw-select sm" id="select-audio-export-mode" data-placeholder="成品 + 分轨双出"></div>
+              </div>
+              <div class="field">
+                <label for="set-bgm-path">外置 BGM 路径（可选 WAV/MP3）</label>
+                <input class="input input-sm mono" type="text" id="set-bgm-path" placeholder="留空仅保留游戏音效轨" />
+              </div>
+              <div class="field">
+                <label for="set-bgm-gain">BGM 音量增益 (dB, -36 ~ +12)</label>
+                <input class="input input-sm mono" type="number" id="set-bgm-gain" min="-36" max="12" step="1" value="-6" />
+              </div>
+              <div class="switch-row" data-switch-row="set-export-clean-plate">
+                <span>有叠层时保留 Clean Plate 纯净底片</span>
+                <button type="button" class="nw-switch" role="switch" id="set-export-clean-plate" aria-checked="true"></button>
+              </div>
+
               <button class="btn btn-sm btn-primary" id="btn-save-settings">保存配置</button>
             </div>
           </div>
@@ -173,22 +234,47 @@
               <span class="pill plain" id="active-shot-stats">0 帧 · 0.0s</span>
               <button class="btn btn-sm" id="btn-anchor-shot" title="将当前镜头轨迹与注视点平移至玩家当前位置">◎ 锚定机位</button>
               <button class="btn btn-sm" id="btn-warmup-shot" title="预加载沿途区块并扫描视锥缓存，防止录制时区块弹出">⚡ 预热区块</button>
+              <button class="btn btn-sm" id="btn-toggle-3d-path" title="在游戏世界内显示/隐藏 3D 样条轨迹与关键帧视锥">◈ 3D 轨道</button>
+              <button class="btn btn-sm" id="btn-toggle-guides" title="在游戏画面内叠加三分法与 2.39:1 安全构图线">⊞ 构图线</button>
             </div>
             <div class="segmented" id="viewport-mode-group">
               <button class="active" data-vp-mode="split">双视口</button>
               <button data-vp-mode="spline">2D 轨迹</button>
+              <button data-vp-mode="spline3d">3D 轨道</button>
               <button data-vp-mode="media">成片与 Take</button>
             </div>
           </div>
 
           <div class="viewport-split" id="viewport-split">
-            <!-- Left/Top: 2D Top-Down Spline Trajectory Canvas -->
+            <!-- Left/Top: 2D Multi-Plane Spline Trajectory Canvas -->
             <div class="viewport-pane" id="pane-spline">
               <div class="canvas-wrap">
                 <canvas id="spline-canvas"></canvas>
                 <div class="hud-overlay" id="spline-hud">T: 0.00s | POS: 0.0, 68.0, 0.0
 ROT: 0.0°, 0.0°, 0.0° | FOV: 70°</div>
-                <div class="hud-legend">拖拽关键帧调整 X/Z · 滚轮缩放 · 右键平移</div>
+                <div class="vp-tools" id="spline2d-plane-group">
+                  <button type="button" class="vp-tool-btn active" data-plane2d="xz" title="顶视图：编辑 X / Z 水平路径">顶视 X/Z</button>
+                  <button type="button" class="vp-tool-btn" data-plane2d="xy" title="正侧视图：编辑 X / Y 高度曲线">侧视 X/Y</button>
+                  <button type="button" class="vp-tool-btn" data-plane2d="zy" title="纵侧视图：编辑 Z / Y 高度曲线">侧视 Z/Y</button>
+                  <button type="button" class="vp-tool-btn" id="btn-fit-2d" title="自动缩放适配全部关键帧">适应</button>
+                </div>
+                <div class="hud-legend" id="spline2d-legend">拖拽关键帧/注视点 · Shift 1格吸附 · Alt 精调 · 空白拖拽/右键平移 · 滚轮缩放 · 双击适配</div>
+              </div>
+            </div>
+
+            <!-- 3D Interactive Orbit Trajectory Viewport -->
+            <div class="viewport-pane hidden" id="pane-spline3d">
+              <div class="canvas-wrap">
+                <canvas id="spline3d-canvas"></canvas>
+                <div class="hud-overlay" id="spline3d-hud">3D 轨道视图 | T: 0.00s</div>
+                <div class="vp-tools" id="spline3d-view-group">
+                  <button type="button" class="vp-tool-btn" data-view3d="iso" title="等轴测透视视角">透视</button>
+                  <button type="button" class="vp-tool-btn" data-view3d="top" title="正顶俯视">顶视</button>
+                  <button type="button" class="vp-tool-btn" data-view3d="front" title="正面平视">正视</button>
+                  <button type="button" class="vp-tool-btn" data-view3d="side" title="侧面平视">侧视</button>
+                  <button type="button" class="vp-tool-btn" id="btn-fit-3d" title="重置 3D 轨道中心与缩放">重置</button>
+                </div>
+                <div class="hud-legend" id="spline3d-legend">拖拽节点移 X/Z · 拖绿色箭头或 Shift+拖调高度 Y · 空白左键旋转 · 右键平移 · 滚轮缩放 · 双击重置</div>
               </div>
             </div>
 
@@ -217,8 +303,9 @@ ROT: 0.0°, 0.0°, 0.0° | FOV: 70°</div>
         <!-- Right Panel: Keyframe & Cue Inspector -->
         <aside class="panel right">
           <div class="panel-tabs">
-            <button class="tab-btn active" data-right-tab="keyframe">关键帧检查器</button>
-            <button class="tab-btn" data-right-tab="cue">Cue 事件</button>
+            <button class="tab-btn active" data-right-tab="keyframe">关键帧</button>
+            <button class="tab-btn" data-right-tab="cue">Cue 特效</button>
+            <button class="tab-btn" data-right-tab="overlay">叠层</button>
           </div>
 
           <div class="panel-body" id="right-tab-keyframe">
@@ -257,6 +344,22 @@ ROT: 0.0°, 0.0°, 0.0° | FOV: 70°</div>
               <div class="section-title">
                 <span>关键帧参数</span>
                 <span class="section-sub" id="kf-id-label">--</span>
+              </div>
+              <div class="kf-thumb-wrap hidden" id="kf-thumb-wrap">
+                <img id="kf-thumb-img" alt="关键帧机位缩略图" />
+              </div>
+              <div class="grid-3">
+                <button type="button" class="btn btn-sm" id="btn-jump-kf" title="将游戏内相机立即传送并锁定到此关键帧机位">✈ 飞到此位</button>
+                <button type="button" class="btn btn-sm" id="btn-overwrite-kf" title="用当前游戏内相机机位覆写本关键帧">↻ 覆写机位</button>
+                <button type="button" class="btn btn-sm" id="btn-pick-lookat" title="从游戏准星射线拾取方块坐标写入 Look-At">⌖ 拾取注视</button>
+              </div>
+              <div class="nudge-grid" id="kf-nudge-pad" title="沿相机本地坐标系微调 0.5 格">
+                <button type="button" class="chip-btn" data-nudge="fwd">前 +</button>
+                <button type="button" class="chip-btn" data-nudge="back">后 -</button>
+                <button type="button" class="chip-btn" data-nudge="left">左 ←</button>
+                <button type="button" class="chip-btn" data-nudge="right">右 →</button>
+                <button type="button" class="chip-btn" data-nudge="up">上 ↑</button>
+                <button type="button" class="chip-btn" data-nudge="down">下 ↓</button>
               </div>
               <div class="grid-3">
                 <div class="field">
@@ -306,7 +409,10 @@ ROT: 0.0°, 0.0°, 0.0° | FOV: 70°</div>
               </div>
 
               <div class="field">
-                <label>缓动曲线 Easing</label>
+                <div class="section-title">
+                  <span>缓动曲线 Easing</span>
+                  <span class="section-sub" id="easing-bezier-label">可拖拽控制点</span>
+                </div>
                 <div class="nw-select sm" id="select-kf-easing" data-placeholder="smoothstep"></div>
               </div>
               <canvas class="easing-canvas" id="easing-canvas"></canvas>
@@ -334,6 +440,30 @@ ROT: 0.0°, 0.0°, 0.0° | FOV: 70°</div>
                 <button class="btn btn-sm btn-primary btn-grow" id="btn-apply-kf">应用修改</button>
                 <button class="btn btn-sm" id="btn-seek-kf">定位</button>
                 <button class="btn btn-sm btn-danger" id="btn-delete-kf">删除</button>
+              </div>
+            </div>
+
+            <div class="section-card">
+              <div class="section-title">
+                <span>镜头归属与重定时</span>
+                <span class="section-sub" id="shot-meta-dur">0.0s</span>
+              </div>
+              <div class="field">
+                <label>所属分组</label>
+                <div class="nw-select sm" id="select-shot-group" data-placeholder="未分组"></div>
+              </div>
+              <div class="switch-row" data-switch-row="sw-constant-speed">
+                <span>恒定弧长匀速运镜 (Constant Speed)</span>
+                <button type="button" class="nw-switch" role="switch" id="sw-constant-speed" aria-checked="false"></button>
+              </div>
+              <div class="grid-2">
+                <button type="button" class="btn btn-sm" id="btn-retime-faster" title="整体时长缩放为 0.75 倍">提速 ×0.75</button>
+                <button type="button" class="btn btn-sm" id="btn-retime-slower" title="整体时长缩放为 1.35 倍">放慢 ×1.35</button>
+              </div>
+              <div class="grid-3">
+                <button type="button" class="btn btn-sm" id="btn-retime-equalize" title="按 3D 空间距离自动均分关键帧时间">等速重排</button>
+                <button type="button" class="btn btn-sm" id="btn-retime-reverse" title="倒放镜头轨迹">倒放</button>
+                <button type="button" class="btn btn-sm" id="btn-retime-custom" title="指定精确目标总时长">定时长</button>
               </div>
             </div>
           </div>
@@ -372,6 +502,79 @@ ROT: 0.0°, 0.0°, 0.0° | FOV: 70°</div>
             <div class="section-card">
               <div class="section-title">当前镜头 Cue 列表</div>
               <div id="cue-list" class="shot-list"></div>
+            </div>
+          </div>
+
+          <div class="panel-body hidden" id="right-tab-overlay">
+            <div class="toolbar-row">
+              <button class="btn btn-sm btn-primary btn-grow" id="btn-add-overlay">+ 在当前时间添加叠层</button>
+            </div>
+
+            <div class="section-card" id="overlay-inspector-form">
+              <div class="section-title">
+                <span>后期叠层参数</span>
+                <span class="section-sub" id="ov-id-label">--</span>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>叠层类型</label>
+                  <div class="nw-select sm" id="select-ov-type" data-placeholder="HTML 模板"></div>
+                </div>
+                <div class="field">
+                  <label>预设模板</label>
+                  <div class="nw-select sm" id="select-ov-template" data-placeholder="下三分之一字幕"></div>
+                </div>
+              </div>
+              <div class="field">
+                <label for="ov-title">主标题 / 名称</label>
+                <input class="input input-sm" type="text" id="ov-title" placeholder="例如：终界网络 · 物流核心" />
+              </div>
+              <div class="field">
+                <label for="ov-subtitle">副标题 / 标注说明</label>
+                <input class="input input-sm" type="text" id="ov-subtitle" placeholder="例如：全自动跨维固液调度系统" />
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label for="ov-in">入场时间 (s)</label>
+                  <input class="input input-sm mono" type="number" step="0.1" min="0" id="ov-in" />
+                </div>
+                <div class="field">
+                  <label for="ov-out">退场时间 (s)</label>
+                  <input class="input input-sm mono" type="number" step="0.1" min="0.1" id="ov-out" />
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label for="ov-badge">角标 / 章节号</label>
+                  <input class="input input-sm mono" type="text" id="ov-badge" placeholder="01 // CORE" />
+                </div>
+                <div class="field">
+                  <label for="ov-accent">强调色</label>
+                  <input class="input input-sm mono" type="text" id="ov-accent" placeholder="#5b9bff" />
+                </div>
+              </div>
+              <div class="field hidden" id="ov-jsonui-fields">
+                <label for="ov-jsonui-dir">JSON UI 资源目录</label>
+                <input class="input input-sm mono" type="text" id="ov-jsonui-dir" placeholder="D:\...\resource_pack\ui" />
+                <label for="ov-jsonui-screen" style="margin-top:4px">Screen 名称 / 隔离节点路径</label>
+                <div class="grid-2">
+                  <input class="input input-sm mono" type="text" id="ov-jsonui-screen" placeholder="hud_screen" />
+                  <input class="input input-sm mono" type="text" id="ov-jsonui-isolate" placeholder="节点路径（可选）" />
+                </div>
+              </div>
+              <div class="field hidden" id="ov-image-fields">
+                <label for="ov-image-path">透明图片路径 (PNG/WebP)</label>
+                <input class="input input-sm mono" type="text" id="ov-image-path" placeholder="D:\...\logo.png" />
+              </div>
+              <div class="toolbar-row">
+                <button class="btn btn-sm btn-primary btn-grow" id="btn-apply-overlay">保存叠层</button>
+                <button class="btn btn-sm btn-danger" id="btn-delete-overlay">删除</button>
+              </div>
+            </div>
+
+            <div class="section-card">
+              <div class="section-title">当前镜头叠层列表</div>
+              <div id="overlay-list" class="shot-list"></div>
             </div>
           </div>
         </aside>
@@ -427,6 +630,25 @@ ROT: 0.0°, 0.0°, 0.0° | FOV: 70°</div>
           <button class="btn btn-sm" id="btn-copy-json">复制</button>
           <button class="btn btn-sm btn-primary" id="btn-confirm-import">确认导入</button>
           <button class="btn btn-sm" id="btn-cancel-modal">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Workbench-Native Input Modal (Group Create/Rename & Custom Retime) -->
+    <div class="modal-backdrop hidden" id="input-modal">
+      <div class="modal-card modal-card-sm">
+        <div class="section-title">
+          <span id="input-modal-title">输入</span>
+          <button class="icon-btn" id="btn-close-input-modal" aria-label="关闭">✕</button>
+        </div>
+        <div class="field">
+          <label id="input-modal-label" for="input-modal-field">名称</label>
+          <input class="input" type="text" id="input-modal-field" />
+        </div>
+        <div class="color-swatch-row hidden" id="input-modal-colors"></div>
+        <div class="toolbar-row" style="justify-content:flex-end">
+          <button class="btn btn-sm btn-primary" id="btn-confirm-input-modal">确认</button>
+          <button class="btn btn-sm" id="btn-cancel-input-modal">取消</button>
         </div>
       </div>
     </div>
