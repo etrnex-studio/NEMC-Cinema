@@ -164,6 +164,8 @@ export class CinemaBridge {
         params: params || {}
       }))
     this.cachedFfmpeg = null
+    this.cachedFfmpegKey = null
+    this.cachedFfmpegAt = 0
   }
 
   setHostApi(hostApi) {
@@ -171,10 +173,16 @@ export class CinemaBridge {
   }
 
   /** Detect FFmpeg from user override, system PATH, or Workbench sharedDir('ffmpeg', ...). */
-  async detectFfmpeg(customPath = '') {
+  async detectFfmpeg(customPath = '', { force = false } = {}) {
+    const normCustom = typeof customPath === 'string' ? customPath.trim() : ''
+    if (!force && this.cachedFfmpeg && this.cachedFfmpegKey === normCustom) {
+      if (this.cachedFfmpeg.ok || Date.now() - this.cachedFfmpegAt < 15000) {
+        return this.cachedFfmpeg
+      }
+    }
     const candidates = []
-    if (customPath && typeof customPath === 'string' && customPath.trim()) {
-      candidates.push(customPath.trim())
+    if (normCustom) {
+      candidates.push(normCustom)
     }
     candidates.push('ffmpeg')
 
@@ -215,6 +223,8 @@ export class CinemaBridge {
           }
         }
         this.cachedFfmpeg = { ok: true, path: resolvedPath, version: firstLine }
+        this.cachedFfmpegKey = normCustom
+        this.cachedFfmpegAt = Date.now()
         return this.cachedFfmpeg
       } catch {
         // try next candidate
@@ -222,6 +232,8 @@ export class CinemaBridge {
     }
 
     this.cachedFfmpeg = { ok: false, path: '', version: '' }
+    this.cachedFfmpegKey = normCustom
+    this.cachedFfmpegAt = Date.now()
     return this.cachedFfmpeg
   }
 
@@ -254,8 +266,10 @@ export class CinemaBridge {
         return
       }
       const pipePath = `\\\\.\\pipe\\nemc_cinema_${pid}`
+      const MAX_PIPE_BYTES = 4 * 1024 * 1024
       let settled = false
-      let buf = ''
+      const chunks = []
+      let totalBytes = 0
 
       const socket = createConnection(pipePath)
       const timer = setTimeout(() => {
@@ -269,9 +283,13 @@ export class CinemaBridge {
         if (settled) return
         settled = true
         clearTimeout(timer)
-        socket.end()
-        if (err) reject(err)
-        else resolve(data)
+        if (err) {
+          socket.destroy()
+          reject(err)
+        } else {
+          socket.end()
+          resolve(data)
+        }
       }
 
       socket.on('connect', () => {
@@ -280,10 +298,18 @@ export class CinemaBridge {
       })
 
       socket.on('data', (chunk) => {
-        buf += chunk.toString('utf8')
-        const nl = buf.indexOf('\n')
-        if (nl >= 0) {
-          const line = buf.slice(0, nl).trim()
+        if (settled) return
+        const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        totalBytes += bufChunk.length
+        if (totalBytes > MAX_PIPE_BYTES) {
+          socket.destroy()
+          finish(new Error(`Named pipe response exceeded ${MAX_PIPE_BYTES} bytes (${method})`))
+          return
+        }
+        const nlInChunk = bufChunk.indexOf(0x0a)
+        if (nlInChunk >= 0) {
+          chunks.push(bufChunk.subarray(0, nlInChunk))
+          const line = Buffer.concat(chunks).toString('utf8').trim()
           const parsed = parseMaybeJson(line)
           if (parsed && typeof parsed === 'object') {
             if (parsed.result && typeof parsed.result === 'object') {
@@ -292,21 +318,17 @@ export class CinemaBridge {
               finish(null, parsed)
             }
           } else {
-            finish(null, { ok: true, raw: line })
+            finish(null, { ok: false, error: 'Non-JSON named pipe response', raw: line })
           }
+          return
         }
+        chunks.push(bufChunk)
       })
 
       socket.on('error', (err) => finish(err))
       socket.on('end', () => {
         if (!settled) {
-          const line = buf.trim()
-          if (line) {
-            const parsed = parseMaybeJson(line)
-            finish(null, typeof parsed === 'object' && parsed ? parsed : { ok: true, raw: line })
-          } else {
-            finish(new Error(`Named pipe closed without response (${method})`))
-          }
+          finish(new Error(`Named pipe closed before complete NDJSON response (${method})`))
         }
       })
     })
@@ -327,7 +349,11 @@ export class CinemaBridge {
       try {
         const res = await this.hostApi.testing.mcdkBridge.callTool(instance.instanceId, toolName, args)
         const unwrapped = unwrapToolResult(res)
-        if (unwrapped.ok || !pid) return unwrapped
+        // Return structured logical responses directly — never retry non-idempotent tools over Named Pipe
+        if (unwrapped && typeof unwrapped === 'object' && 'ok' in unwrapped) {
+          return unwrapped
+        }
+        if (!pid) return unwrapped
       } catch (err) {
         if (!pid) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -383,6 +409,53 @@ export class CinemaBridge {
   async setNativeCaptureBackend(instance, backend = 'auto') {
     const valid = ['auto', 'd3d12', 'd3d11', 'opengl'].includes(backend) ? backend : 'auto'
     return this.callNativeTool(instance, 'cinema_set_capture_backend', { backend: valid })
+  }
+
+  async focusNativeWindow(instance) {
+    return this.callNativeTool(instance, 'cinema_focus_window', {}, { preferPipe: true })
+  }
+
+  async grabNativeThumbnail(instance, maxWidth = 240, maxHeight = 135) {
+    return this.callNativeTool(
+      instance,
+      'cinema_grab_thumbnail',
+      {
+        maxWidth: Math.max(64, Math.min(640, Math.round(Number(maxWidth) || 240))),
+        maxHeight: Math.max(36, Math.min(360, Math.round(Number(maxHeight) || 135)))
+      },
+      { preferPipe: true }
+    )
+  }
+
+  async startNativeAudioCapture(
+    instance,
+    { outputPath, sampleRate = 48000, channels = 2, processOnly = true, audioSource = 'auto', nrtLockstep = false, stepFps = 60 } = {}
+  ) {
+    const validSource = ['auto', 'fmod', 'wasapi'].includes(audioSource) ? audioSource : 'auto'
+    const payload = {
+      outputPath: String(outputPath || ''),
+      sampleRate: Math.max(16000, Math.min(96000, Math.round(Number(sampleRate) || 48000))),
+      channels: Math.max(1, Math.min(2, Math.round(Number(channels) || 2))),
+      processOnly: processOnly !== false,
+      audioSource: validSource,
+      nrtLockstep: Boolean(nrtLockstep)
+    }
+    if (nrtLockstep) {
+      payload.stepFps = Math.max(15, Math.min(240, Number(stepFps) || 60))
+    }
+    return this.callNativeTool(instance, 'cinema_start_audio_capture', payload, { preferPipe: true })
+  }
+
+  async probeNativeFmod(instance) {
+    return this.callNativeTool(instance, 'cinema_fmod_probe', {}, { preferPipe: true })
+  }
+
+  async stopNativeAudioCapture(instance) {
+    return this.callNativeTool(instance, 'cinema_stop_audio_capture', {}, { preferPipe: true })
+  }
+
+  async getNativeAudioStatus(instance) {
+    return this.callNativeTool(instance, 'cinema_audio_status', {}, { preferPipe: true })
   }
 
   /**
@@ -476,7 +549,8 @@ export class CinemaBridge {
   }
 
   async directorRunCue(instanceId, cue) {
-    const side = cue?.type === 'camera_fx' || cue?.type === 'fov' ? 'client' : 'server'
+    const clientTypes = new Set(['camera_fx', 'fov', 'vfx_box', 'vfx_beam', 'block_anim', 'vfx_clear'])
+    const side = clientTypes.has(cue?.type) ? 'client' : 'server'
     const code = `import cinema_director_scripts.bridge_api as b; _result = b.run_cue(${toPyJsonArg(cue)})`
     return this.executeDirectorCode(instanceId, side, code)
   }
@@ -594,6 +668,62 @@ export class CinemaBridge {
       instanceId,
       'server',
       'import cinema_director_scripts.bridge_api as b; _result = b.clear_warmup_areas()'
+    )
+  }
+
+  async directorPreviewShot(instanceId, shot, opts = {}) {
+    const shotArg = shot ? toPyJsonArg(shot) : 'None'
+    const optsArg = toPyJsonArg(opts || {})
+    return this.executeDirectorCode(
+      instanceId,
+      'client',
+      `import cinema_director_scripts.bridge_api as b; _result = b.preview_shot(${shotArg}, ${optsArg})`
+    )
+  }
+
+  async directorShow3dPath(instanceId, shot = null, opts = {}) {
+    const shotArg = shot ? toPyJsonArg(shot) : 'None'
+    const optsArg = toPyJsonArg(opts || {})
+    return this.executeDirectorCode(
+      instanceId,
+      'client',
+      `import cinema_director_scripts.bridge_api as b; _result = b.show_3d_path(${shotArg}, ${optsArg})`
+    )
+  }
+
+  async directorHide3dPath(instanceId) {
+    return this.executeDirectorCode(
+      instanceId,
+      'client',
+      'import cinema_director_scripts.bridge_api as b; _result = b.hide_3d_path()'
+    )
+  }
+
+  async directorSetGuidesOverlay(instanceId, enabled = true) {
+    const pyBool = enabled ? 'True' : 'False'
+    return this.executeDirectorCode(
+      instanceId,
+      'client',
+      `import cinema_director_scripts.bridge_api as b; _result = b.set_guides_overlay(${pyBool})`
+    )
+  }
+
+  async directorTeleportToPose(instanceId, pos, rot, fov = null) {
+    const posArg = toPyJsonArg(pos)
+    const rotArg = toPyJsonArg(rot)
+    const fovArg = fov === null || fov === undefined ? 'None' : String(Number(fov))
+    return this.executeDirectorCode(
+      instanceId,
+      'client',
+      `import cinema_director_scripts.bridge_api as b; _result = b.teleport_to_pose(${posArg}, ${rotArg}, ${fovArg})`
+    )
+  }
+
+  async directorPickLookAtTarget(instanceId) {
+    return this.executeDirectorCode(
+      instanceId,
+      'client',
+      'import cinema_director_scripts.bridge_api as b; _result = b.pick_look_at_target()'
     )
   }
 }

@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { getShotDuration, sortKeyframes } from './spline.mjs'
+import { getShotDuration, normalizeEasingName, sortKeyframes } from './spline.mjs'
 
 export const DEFAULT_SETTINGS = Object.freeze({
   resolution: 'native', // 'native' | '1280x720' | '1920x1080' | '2560x1440' | '3840x2160'
@@ -24,16 +24,38 @@ export const DEFAULT_SETTINGS = Object.freeze({
   warmupDurationSec: 2.5,
   hideHud: true,
   hidePlayer: true,
+  followPlayer: true,
   zeroDrop: true,
   exactFrameStop: true,
   watchdogMs: 1500,
   autoAnchorPresets: true,
+  autoFocusOnPreview: true,
+  previewLeadInSec: 0.15,
+  show3dPath: false,
+  showGuides: false,
+  exportMetaSidecar: true,
+  grabKeyframeThumbs: true,
   vignette: 0,
   ffmpegPath: '',
   outputDir: '',
   resetSceneBetweenTakes: true,
+  recordAudio: true,
+  audioProcessOnly: true,
+  audioExportMode: 'both', // 'muxed' | 'multi_track' | 'stems' | 'both'
+  bgmPath: '',
+  bgmGainDb: -6,
+  exportCleanPlate: true,
   selectedProjectId: null
 })
+
+export const GROUP_COLORS = Object.freeze([
+  '#5b9bff',
+  '#52a535',
+  '#e3a93d',
+  '#b47aff',
+  '#3cc8d6',
+  '#f0716a'
+])
 
 function makeId(prefix) {
   return `${prefix}_${randomUUID().slice(0, 8)}`
@@ -166,7 +188,7 @@ export function buildDollyZoomShot({
       ],
       rot: [Number(pitch), Number(yaw), 0],
       fov: round3(fov),
-      easing: i === 0 ? easing : 'linear',
+      easing: i === n - 1 ? 'linear' : easing,
       dwell: 0,
       lookAt: [round3(targetPos[0]), round3(targetPos[1]), round3(targetPos[2])]
     })
@@ -176,6 +198,54 @@ export function buildDollyZoomShot({
     description: '希区柯克式滑动变焦：主体在画面中的尺寸保持恒定，背景空间产生强烈透视拉伸。',
     projectId,
     interpolation: 'catmull_rom',
+    keyframes,
+    cues: []
+  }
+}
+
+export function buildOrbitHelixShot({
+  centerPos = [0, 68, 0],
+  radius = 16,
+  startYOffset = 2,
+  endYOffset = 14,
+  turns = 1.0,
+  duration = 8.0,
+  fov = 62,
+  samples = 9,
+  projectId = null,
+  groupId = null
+} = {}) {
+  const rad = Math.max(2, Math.min(80, Number(radius) || 16))
+  const dur = Math.max(1.0, Number(duration) || 8.0)
+  const n = Math.max(4, Math.min(33, Math.round(Number(samples) || 9)))
+  const f = Math.max(30, Math.min(110, Number(fov) || 62))
+  const round3 = (v) => Math.round(v * 1000) / 1000
+  const keyframes = []
+  for (let i = 0; i < n; i++) {
+    const u = i / (n - 1)
+    const angle = u * turns * Math.PI * 2
+    const px = centerPos[0] + Math.sin(angle) * rad
+    const py = centerPos[1] + startYOffset + (endYOffset - startYOffset) * u
+    const pz = centerPos[2] + Math.cos(angle) * rad
+    const yawDeg = (((180 - (angle * 180) / Math.PI + 180) % 360) + 360) % 360 - 180
+    keyframes.push({
+      id: makeId('kf'),
+      t: round3(u * dur),
+      pos: [round3(px), round3(py), round3(pz)],
+      rot: [15, round3(yawDeg), 0],
+      fov: f,
+      easing: 'linear',
+      dwell: 0,
+      lookAt: [round3(centerPos[0]), round3(centerPos[1]), round3(centerPos[2])]
+    })
+  }
+  return {
+    name: `螺旋环绕 · Orbit Helix (R=${Math.round(rad)})`,
+    description: '以目标中心为焦点的平滑螺旋爬升/下降环绕运镜，适合大型产线与建筑展示。',
+    projectId,
+    groupId,
+    interpolation: 'catmull_rom',
+    constantSpeed: true,
     keyframes,
     cues: []
   }
@@ -191,8 +261,13 @@ function safeReadJson(filePath, fallback) {
 }
 
 function safeWriteJson(filePath, value) {
-  writeFileSync(filePath, JSON.stringify(value, null, 2), 'utf8')
+  const payload = JSON.stringify(value, null, 2)
+  const tmpPath = `${filePath}.tmp`
+  writeFileSync(tmpPath, payload, 'utf8')
+  renameSync(tmpPath, filePath)
 }
+
+const VALID_THUMB_DATA_URL_RE = /^data:image\/(bmp|png|jpe?g|webp);base64,[A-Za-z0-9+/=]+$/i
 
 function sanitizeKeyframe(raw, fallbackTime = 0) {
   const pos = Array.isArray(raw?.pos) ? raw.pos : [0, 68, 0]
@@ -201,16 +276,20 @@ function sanitizeKeyframe(raw, fallbackTime = 0) {
     Array.isArray(raw?.lookAt) && raw.lookAt.length === 3
       ? [Number(raw.lookAt[0]) || 0, Number(raw.lookAt[1]) || 0, Number(raw.lookAt[2]) || 0]
       : null
-  return {
+  const kf = {
     id: typeof raw?.id === 'string' && raw.id ? raw.id : makeId('kf'),
     t: Math.max(0, Number(raw?.t ?? fallbackTime) || 0),
     pos: [Number(pos[0]) || 0, Number(pos[1]) || 0, Number(pos[2]) || 0],
     rot: [Number(rot[0]) || 0, Number(rot[1]) || 0, Number(rot[2]) || 0],
     fov: Math.min(110, Math.max(30, Number(raw?.fov ?? 70) || 70)),
-    easing: typeof raw?.easing === 'string' && raw.easing ? raw.easing : 'smoothstep',
+    easing: normalizeEasingName(raw?.easing || 'smoothstep'),
     dwell: Math.max(0, Number(raw?.dwell ?? 0) || 0),
     lookAt
   }
+  if (typeof raw?.thumbDataUrl === 'string' && VALID_THUMB_DATA_URL_RE.test(raw.thumbDataUrl) && raw.thumbDataUrl.length <= 450000) {
+    kf.thumbDataUrl = raw.thumbDataUrl
+  }
+  return kf
 }
 
 function sanitizeCue(raw) {
@@ -220,6 +299,11 @@ function sanitizeCue(raw) {
     'weather',
     'camera_fx',
     'fov',
+    'sound',
+    'vfx_box',
+    'vfx_beam',
+    'block_anim',
+    'vfx_clear',
     'event',
     'scene_snapshot',
     'scene_restore'
@@ -233,17 +317,121 @@ function sanitizeCue(raw) {
   }
 }
 
+const SAFE_OVERLAY_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+const VALID_OVERLAY_TEMPLATES = new Set(['lower_third', 'title_card', 'machine_callout', 'cinematic_bar', 'custom'])
+
+function clampNum(val, min, max, fallback) {
+  const n = Number(val)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(min, Math.min(max, n))
+}
+
+export function sanitizeOverlay(raw) {
+  const validTypes = new Set(['html', 'jsonui', 'image'])
+  const type = validTypes.has(raw?.type) ? raw.type : 'html'
+  const inT = clampNum(raw?.inT, 0, 86400, 0)
+  const rawOut = Number(raw?.outT)
+  const outT = Number.isFinite(rawOut) && rawOut > inT + 0.05 ? rawOut : Number((inT + 3.0).toFixed(2))
+  const rawAnchor = raw?.anchor && typeof raw.anchor === 'object' ? raw.anchor : {}
+  const anchorMode = rawAnchor.mode === 'world' ? 'world' : 'screen'
+  const worldPos =
+    Array.isArray(rawAnchor.worldPos) && rawAnchor.worldPos.length === 3
+      ? [
+          clampNum(rawAnchor.worldPos[0], -3e7, 3e7, 0),
+          clampNum(rawAnchor.worldPos[1], -1000, 10000, 64),
+          clampNum(rawAnchor.worldPos[2], -3e7, 3e7, 0)
+        ]
+      : null
+  const rawSrc = raw?.source && typeof raw.source === 'object' ? raw.source : {}
+  const rawW = Number(rawSrc.width)
+  const rawH = Number(rawSrc.height)
+  const source = {
+    template: VALID_OVERLAY_TEMPLATES.has(rawSrc.template) ? rawSrc.template : 'lower_third',
+    title: typeof rawSrc.title === 'string' ? rawSrc.title : '',
+    subtitle: typeof rawSrc.subtitle === 'string' ? rawSrc.subtitle : '',
+    badge: typeof rawSrc.badge === 'string' ? rawSrc.badge : '',
+    accentColor:
+      typeof rawSrc.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(rawSrc.accentColor.trim())
+        ? rawSrc.accentColor.trim()
+        : '#5b9bff',
+    html: typeof rawSrc.html === 'string' ? rawSrc.html : '',
+    filePath: typeof rawSrc.filePath === 'string' ? rawSrc.filePath : '',
+    jsonUiDir: typeof rawSrc.jsonUiDir === 'string' ? rawSrc.jsonUiDir : '',
+    screenName: typeof rawSrc.screenName === 'string' ? rawSrc.screenName : '',
+    isolateNodePath: typeof rawSrc.isolateNodePath === 'string' ? rawSrc.isolateNodePath : '',
+    scenario: typeof rawSrc.scenario === 'string' ? rawSrc.scenario : '',
+    scenarios: Array.isArray(rawSrc.scenarios)
+      ? rawSrc.scenarios.filter((s) => typeof s === 'string' && s.trim()).slice(0, 16)
+      : [],
+    width: Number.isFinite(rawW) && rawW > 0 ? Math.max(64, Math.min(3840, Math.round(rawW))) : 0,
+    height: Number.isFinite(rawH) && rawH > 0 ? Math.max(32, Math.min(2160, Math.round(rawH))) : 0
+  }
+  const rawId = typeof raw?.id === 'string' ? raw.id.trim() : ''
+  const safeId = SAFE_OVERLAY_ID_RE.test(rawId) ? rawId : makeId('ov')
+  return {
+    id: safeId,
+    name: typeof raw?.name === 'string' && raw.name.trim() ? raw.name.trim() : source.title || '叠层元素',
+    type,
+    enabled: raw?.enabled !== false,
+    inT: Number(inT.toFixed(3)),
+    outT: Number(outT.toFixed(3)),
+    zIndex: Number.isFinite(Number(raw?.zIndex)) ? Math.round(Number(raw.zIndex)) : 10,
+    opacity: clampNum(raw?.opacity, 0, 1, 1),
+    fadeInSec: clampNum(raw?.fadeInSec, 0, 2.0, 0.25),
+    fadeOutSec: clampNum(raw?.fadeOutSec, 0, 2.0, 0.25),
+    dynamic: Boolean(raw?.dynamic),
+    anchor: {
+      mode: anchorMode,
+      x: clampNum(rawAnchor.x, 0, 1, 0.5),
+      y: clampNum(rawAnchor.y, 0, 1, 0.82),
+      worldPos,
+      offsetX: clampNum(rawAnchor.offsetX, -4000, 4000, 0),
+      offsetY: clampNum(rawAnchor.offsetY, -4000, 4000, 0),
+      scale: clampNum(rawAnchor.scale, 0.2, 3.0, 1.0)
+    },
+    source
+  }
+}
+
+export function normalizeGroup(raw, fallbackOrder = 0) {
+  const now = new Date().toISOString()
+  const color = typeof raw?.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.color.trim())
+    ? raw.color.trim()
+    : GROUP_COLORS[Math.abs(fallbackOrder) % GROUP_COLORS.length]
+  return {
+    id: typeof raw?.id === 'string' && raw.id.trim() ? raw.id.trim() : makeId('grp'),
+    name: typeof raw?.name === 'string' && raw.name.trim() ? raw.name.trim() : '未命名分组',
+    color,
+    projectId: typeof raw?.projectId === 'string' && raw.projectId ? raw.projectId : null,
+    order: Number.isFinite(Number(raw?.order)) ? Number(raw.order) : fallbackOrder,
+    collapsed: Boolean(raw?.collapsed),
+    createdAt: raw?.createdAt || now,
+    updatedAt: now
+  }
+}
+
 export function normalizeShot(raw) {
   const now = new Date().toISOString()
   const keyframes = sortKeyframes((Array.isArray(raw?.keyframes) ? raw.keyframes : []).map((k, i) => sanitizeKeyframe(k, i * 2)))
   const cues = (Array.isArray(raw?.cues) ? raw.cues : []).map(sanitizeCue).sort((a, b) => a.t - b.t)
+  const overlays = (Array.isArray(raw?.overlays) ? raw.overlays : [])
+    .map(sanitizeOverlay)
+    .sort((a, b) => a.zIndex - b.zIndex || a.inT - b.inT)
   const validInterp = new Set(['catmull_rom', 'linear', 'hermite'])
+  const tags = Array.isArray(raw?.tags)
+    ? [...new Set(raw.tags.map((t) => String(t || '').trim()).filter(Boolean))].slice(0, 16)
+    : []
   const shot = {
     id: typeof raw?.id === 'string' && raw.id ? raw.id : makeId('shot'),
     name: typeof raw?.name === 'string' && raw.name.trim() ? raw.name.trim() : '未命名镜头',
     description: typeof raw?.description === 'string' ? raw.description : '',
+    notes: typeof raw?.notes === 'string' ? raw.notes : '',
     projectId: typeof raw?.projectId === 'string' && raw.projectId ? raw.projectId : null,
+    groupId: typeof raw?.groupId === 'string' && raw.groupId.trim() ? raw.groupId.trim() : null,
+    order: Number.isFinite(Number(raw?.order)) ? Number(raw.order) : 0,
+    tags,
     interpolation: validInterp.has(raw?.interpolation) ? raw.interpolation : 'catmull_rom',
+    constantSpeed: Boolean(raw?.constantSpeed),
     isPreset: Boolean(raw?.isPreset),
     anchoredTo:
       Array.isArray(raw?.anchoredTo) && raw.anchoredTo.length === 3
@@ -252,7 +440,8 @@ export function normalizeShot(raw) {
     createdAt: raw?.createdAt || now,
     updatedAt: now,
     keyframes,
-    cues
+    cues,
+    overlays
   }
   shot.duration = getShotDuration(shot)
   return shot
@@ -262,22 +451,29 @@ export class CinemaStore {
   constructor(dataDir) {
     this.dataDir = dataDir
     this.shotsPath = join(dataDir, 'shots.json')
+    this.groupsPath = join(dataDir, 'groups.json')
     this.takesPath = join(dataDir, 'takes.json')
     this.settingsPath = join(dataDir, 'settings.json')
     this.takesDir = join(dataDir, 'takes')
     this.shots = []
+    this.groups = []
     this.takes = []
     this.settings = { ...DEFAULT_SETTINGS }
     this.shotsMtimeMs = 0
+    this.groupsMtimeMs = 0
     this.load()
   }
 
-  _getShotsMtimeMs() {
+  _getFileMtimeMs(p) {
     try {
-      return existsSync(this.shotsPath) ? statSync(this.shotsPath).mtimeMs : 0
+      return existsSync(p) ? statSync(p).mtimeMs : 0
     } catch {
       return 0
     }
+  }
+
+  _getShotsMtimeMs() {
+    return this._getFileMtimeMs(this.shotsPath)
   }
 
   ensureDirs() {
@@ -292,22 +488,33 @@ export class CinemaStore {
       this.shots = rawShots.map(normalizeShot)
       this.shotsMtimeMs = this._getShotsMtimeMs()
     } else {
+      if (existsSync(this.shotsPath) && rawShots === null) {
+        try {
+          copyFileSync(this.shotsPath, `${this.shotsPath}.corrupt.${Date.now()}`)
+        } catch {
+          // ignore backup failure
+        }
+      }
       this.shots = createPresetShots().map(normalizeShot)
       this.saveShots()
     }
+
+    const rawGroups = safeReadJson(this.groupsPath, [])
+    this.groups = Array.isArray(rawGroups)
+      ? rawGroups.map((g, i) => normalizeGroup(g, i)).sort((a, b) => a.order - b.order)
+      : []
+    this.groupsMtimeMs = this._getFileMtimeMs(this.groupsPath)
 
     const rawTakes = safeReadJson(this.takesPath, [])
     this.takes = Array.isArray(rawTakes) ? rawTakes : []
 
     const rawSettings = safeReadJson(this.settingsPath, {})
-    this.settings = {
-      ...DEFAULT_SETTINGS,
-      ...(rawSettings && typeof rawSettings === 'object' ? rawSettings : {})
-    }
+    this.settings = { ...DEFAULT_SETTINGS }
+    this.updateSettings(rawSettings && typeof rawSettings === 'object' ? rawSettings : {})
     if (!this.settings.outputDir) {
       this.settings.outputDir = this.takesDir
+      this.saveSettings()
     }
-    this.saveSettings()
   }
 
   saveShots() {
@@ -316,14 +523,33 @@ export class CinemaStore {
     this.shotsMtimeMs = this._getShotsMtimeMs()
   }
 
+  saveGroups() {
+    this.ensureDirs()
+    safeWriteJson(this.groupsPath, this.groups)
+    this.groupsMtimeMs = this._getFileMtimeMs(this.groupsPath)
+  }
+
   reloadShotsIfChanged() {
+    let changed = false
     const mtimeMs = this._getShotsMtimeMs()
-    if (!mtimeMs || mtimeMs === this.shotsMtimeMs) return false
-    const rawShots = safeReadJson(this.shotsPath, null)
-    if (!Array.isArray(rawShots)) return false
-    this.shots = rawShots.map(normalizeShot)
-    this.shotsMtimeMs = mtimeMs
-    return true
+    if (mtimeMs && mtimeMs !== this.shotsMtimeMs) {
+      const rawShots = safeReadJson(this.shotsPath, null)
+      if (Array.isArray(rawShots)) {
+        this.shots = rawShots.map(normalizeShot)
+        this.shotsMtimeMs = mtimeMs
+        changed = true
+      }
+    }
+    const gMtime = this._getFileMtimeMs(this.groupsPath)
+    if (gMtime && gMtime !== this.groupsMtimeMs) {
+      const rawGroups = safeReadJson(this.groupsPath, null)
+      if (Array.isArray(rawGroups)) {
+        this.groups = rawGroups.map((g, i) => normalizeGroup(g, i)).sort((a, b) => a.order - b.order)
+        this.groupsMtimeMs = gMtime
+        changed = true
+      }
+    }
+    return changed
   }
 
   saveTakes() {
@@ -343,10 +569,10 @@ export class CinemaStore {
   updateSettings(patch) {
     if (!patch || typeof patch !== 'object') return this.getSettings()
     const next = { ...this.settings, ...patch }
-    next.fps = Math.max(15, Math.min(240, Number(next.fps) || 60))
-    next.bitrateKbps = Math.max(1000, Math.min(200000, Number(next.bitrateKbps) || 24000))
-    next.crf = Math.max(0, Math.min(51, Number(next.crf ?? 16)))
-    next.timeScale = Math.max(0.05, Math.min(4.0, Number(next.timeScale) || 1.0))
+    next.fps = clampNum(next.fps, 15, 240, 60)
+    next.bitrateKbps = clampNum(next.bitrateKbps, 1000, 200000, 24000)
+    next.crf = clampNum(next.crf, 0, 51, 16)
+    next.timeScale = clampNum(next.timeScale, 0.05, 4.0, 1.0)
     if (!['realtime', 'slowmo', 'framestep'].includes(next.mode)) next.mode = 'realtime'
     if (!['hevc_nvenc', 'h264_nvenc', 'libx264'].includes(next.codec)) next.codec = 'hevc_nvenc'
     if (!['auto', 'd3d12', 'd3d11', 'opengl'].includes(next.captureBackend)) next.captureBackend = 'auto'
@@ -354,17 +580,118 @@ export class CinemaStore {
     next.fastStop = next.fastStop !== false
     if (!['perspective', 'ortho_telephoto'].includes(next.projection)) next.projection = 'perspective'
     next.warmupChunks = next.warmupChunks !== false
-    next.warmupDurationSec = Math.max(0.5, Math.min(15.0, Number(next.warmupDurationSec ?? 2.5) || 2.5))
+    next.warmupDurationSec = clampNum(next.warmupDurationSec, 0.5, 15.0, 2.5)
     next.exactFrameStop = next.exactFrameStop !== false
-    next.watchdogMs = Math.max(100, Math.min(15000, Math.round(Number(next.watchdogMs ?? 1500) || 1500)))
-    next.letterboxAspect = Math.max(0, Math.min(4.0, Number(next.letterboxAspect) || 0))
-    next.orthoDistance = Math.max(20, Math.min(96, Number(next.orthoDistance) || 55))
-    next.cameraShakeAmplitude = Math.max(0, Math.min(3.0, Number(next.cameraShakeAmplitude ?? 0.35)))
-    next.cameraShakeFrequency = Math.max(0.1, Math.min(10.0, Number(next.cameraShakeFrequency ?? 1.2)))
+    next.watchdogMs = Math.round(clampNum(next.watchdogMs, 100, 15000, 1500))
+    next.autoAnchorPresets = next.autoAnchorPresets !== false
+    next.autoFocusOnPreview = next.autoFocusOnPreview !== false
+    next.previewLeadInSec = clampNum(next.previewLeadInSec, 0, 3.0, 0.15)
+    next.show3dPath = Boolean(next.show3dPath)
+    next.showGuides = Boolean(next.showGuides)
+    next.exportMetaSidecar = next.exportMetaSidecar !== false
+    next.grabKeyframeThumbs = next.grabKeyframeThumbs !== false
+    next.letterboxAspect = clampNum(next.letterboxAspect, 0, 4.0, 0)
+    next.orthoDistance = clampNum(next.orthoDistance, 20, 96, 55)
+    next.cameraShakeAmplitude = clampNum(next.cameraShakeAmplitude, 0, 3.0, 0.35)
+    next.cameraShakeFrequency = clampNum(next.cameraShakeFrequency, 0.1, 10.0, 1.2)
+    next.recordAudio = next.recordAudio !== false
+    next.audioProcessOnly = next.audioProcessOnly !== false
+    if (!['muxed', 'multi_track', 'stems', 'both'].includes(next.audioExportMode)) next.audioExportMode = 'both'
+    next.bgmPath = typeof next.bgmPath === 'string' ? next.bgmPath.trim() : ''
+    next.bgmGainDb = clampNum(next.bgmGainDb, -36, 12, -6)
+    next.exportCleanPlate = next.exportCleanPlate !== false
+    next.outputDir = typeof next.outputDir === 'string' ? next.outputDir.trim() : ''
     if (!next.outputDir) next.outputDir = this.takesDir
     this.settings = next
     this.saveSettings()
     return this.getSettings()
+  }
+
+  listGroups(projectId = null) {
+    const list = projectId
+      ? this.groups.filter((g) => !g.projectId || g.projectId === projectId)
+      : this.groups
+    return [...list].sort((a, b) => a.order - b.order).map((g) => ({ ...g }))
+  }
+
+  getGroup(groupId) {
+    return this.groups.find((g) => g.id === groupId) || null
+  }
+
+  createGroup(input = {}) {
+    const nextOrder = this.groups.length > 0 ? Math.max(...this.groups.map((g) => g.order)) + 1 : 0
+    const grp = normalizeGroup({ ...input, id: input.id || makeId('grp'), order: input.order ?? nextOrder }, nextOrder)
+    this.groups.push(grp)
+    this.saveGroups()
+    return grp
+  }
+
+  updateGroup(groupId, patch = {}) {
+    const idx = this.groups.findIndex((g) => g.id === groupId)
+    if (idx < 0) return null
+    const merged = normalizeGroup(
+      { ...this.groups[idx], ...patch, id: groupId, createdAt: this.groups[idx].createdAt },
+      this.groups[idx].order
+    )
+    this.groups[idx] = merged
+    this.groups.sort((a, b) => a.order - b.order)
+    this.saveGroups()
+    return merged
+  }
+
+  saveGroup(input = {}) {
+    const clean = {}
+    for (const [k, v] of Object.entries(input || {})) {
+      if (v !== undefined) clean[k] = v
+    }
+    const reqId = typeof clean.id === 'string' && clean.id.trim() ? clean.id.trim() : null
+    if (reqId && this.getGroup(reqId)) {
+      return this.updateGroup(reqId, clean)
+    }
+    return this.createGroup({ ...clean, id: reqId || makeId('grp') })
+  }
+
+  deleteGroup(groupId) {
+    const before = this.groups.length
+    this.groups = this.groups.filter((g) => g.id !== groupId)
+    if (this.groups.length === before) return false
+    this.saveGroups()
+    let touched = false
+    this.shots = this.shots.map((s) => {
+      if (s.groupId === groupId) {
+        touched = true
+        return { ...s, groupId: null }
+      }
+      return s
+    })
+    if (touched) this.saveShots()
+    return true
+  }
+
+  moveShotToGroup(shotId, groupId, order = null) {
+    const targetGroupId = groupId && this.getGroup(groupId) ? groupId : null
+    const nextOrder = order !== null && Number.isFinite(Number(order))
+      ? Number(order)
+      : this.shots.filter((s) => s.groupId === targetGroupId).length
+    return this.updateShot(shotId, { groupId: targetGroupId, order: nextOrder })
+  }
+
+  listShotsInGroup(groupId) {
+    return this.shots
+      .filter((s) => (groupId ? s.groupId === groupId : !s.groupId))
+      .sort((a, b) => (a.order - b.order) || a.createdAt.localeCompare(b.createdAt))
+      .map((s) => ({ ...s }))
+  }
+
+  exportGroupPackJson(groupId) {
+    const group = this.getGroup(groupId)
+    if (!group) return null
+    return JSON.stringify({
+      format: 'nemc-cinema-group-pack',
+      version: 1,
+      group,
+      shots: this.listShotsInGroup(groupId)
+    }, null, 2)
   }
 
   listShots(projectId = null) {
@@ -398,7 +725,8 @@ export class CinemaStore {
       name: newName || `${src.name} (副本)`,
       isPreset: false,
       keyframes: src.keyframes.map((k) => ({ ...k, id: makeId('kf') })),
-      cues: src.cues.map((c) => ({ ...c, id: makeId('cue') }))
+      cues: src.cues.map((c) => ({ ...c, id: makeId('cue') })),
+      overlays: (src.overlays || []).map((o) => ({ ...o, id: makeId('ov') }))
     })
     this.shots.push(copy)
     this.saveShots()
@@ -429,9 +757,21 @@ export class CinemaStore {
       const idx = this.shots.findIndex((s) => s.id === requestedId)
       if (idx >= 0) {
         const existing = this.shots[idx]
+        const prevThumbs = new Map()
+        for (const ek of existing.keyframes || []) {
+          if (ek.id && ek.thumbDataUrl) prevThumbs.set(ek.id, ek.thumbDataUrl)
+        }
+        const mergedClean = { ...clean }
+        if (Array.isArray(mergedClean.keyframes) && prevThumbs.size > 0) {
+          mergedClean.keyframes = mergedClean.keyframes.map((kf) =>
+            kf && kf.id && kf.thumbDataUrl === undefined && prevThumbs.has(kf.id)
+              ? { ...kf, thumbDataUrl: prevThumbs.get(kf.id) }
+              : kf
+          )
+        }
         const merged = normalizeShot({
           ...existing,
-          ...clean,
+          ...mergedClean,
           id: requestedId,
           isPreset: clean.isPreset !== undefined ? Boolean(clean.isPreset) : existing.isPreset,
           createdAt: existing.createdAt
@@ -501,7 +841,12 @@ export class CinemaStore {
   upsertKeyframe(shotId, kfInput) {
     const shot = this.getShot(shotId)
     if (!shot) return null
-    const kf = sanitizeKeyframe(kfInput)
+    const existing = kfInput?.id ? shot.keyframes.find((item) => item.id === kfInput.id) : null
+    const mergedInput =
+      existing && kfInput && kfInput.thumbDataUrl === undefined && existing.thumbDataUrl
+        ? { ...kfInput, thumbDataUrl: existing.thumbDataUrl }
+        : kfInput
+    const kf = sanitizeKeyframe(mergedInput)
     const idx = shot.keyframes.findIndex((item) => item.id === kf.id)
     const nextKfs = [...shot.keyframes]
     if (idx >= 0) nextKfs[idx] = kf
@@ -534,6 +879,40 @@ export class CinemaStore {
     return this.updateShot(shotId, { cues: nextCues })
   }
 
+  upsertOverlay(shotId, overlayInput) {
+    const shot = this.getShot(shotId)
+    if (!shot) return null
+    const list = Array.isArray(shot.overlays) ? [...shot.overlays] : []
+    const reqId = typeof overlayInput?.id === 'string' ? overlayInput.id.trim() : ''
+    const existing = reqId ? list.find((item) => item.id === reqId) : null
+    const mergedInput = existing
+      ? {
+          ...existing,
+          ...overlayInput,
+          anchor: {
+            ...(existing.anchor || {}),
+            ...(overlayInput?.anchor && typeof overlayInput.anchor === 'object' ? overlayInput.anchor : {})
+          },
+          source: {
+            ...(existing.source || {}),
+            ...(overlayInput?.source && typeof overlayInput.source === 'object' ? overlayInput.source : {})
+          }
+        }
+      : overlayInput
+    const overlay = sanitizeOverlay(mergedInput)
+    const idx = list.findIndex((item) => item.id === overlay.id)
+    if (idx >= 0) list[idx] = overlay
+    else list.push(overlay)
+    return { shot: this.updateShot(shotId, { overlays: list }), overlay }
+  }
+
+  deleteOverlay(shotId, overlayId) {
+    const shot = this.getShot(shotId)
+    if (!shot) return null
+    const nextOverlays = (shot.overlays || []).filter((item) => item.id !== overlayId)
+    return this.updateShot(shotId, { overlays: nextOverlays })
+  }
+
   exportShotJson(shotId) {
     const shot = this.getShot(shotId)
     if (!shot) return null
@@ -542,6 +921,26 @@ export class CinemaStore {
 
   importShotJson(jsonText, projectId = null) {
     const parsed = typeof jsonText === 'string' ? JSON.parse(jsonText) : jsonText
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.format === 'nemc-cinema-group-pack' && Array.isArray(parsed.shots)) {
+      const grp = parsed.group
+        ? this.createGroup({ ...parsed.group, id: makeId('grp'), projectId: projectId ?? parsed.group.projectId ?? null })
+        : null
+      const imported = []
+      for (let i = 0; i < parsed.shots.length; i++) {
+        const item = parsed.shots[i]
+        if (!item || typeof item !== 'object') continue
+        const shot = this.createShot({
+          ...item,
+          id: makeId('shot'),
+          groupId: grp ? grp.id : null,
+          order: i,
+          projectId: projectId ?? item.projectId ?? null,
+          isPreset: false
+        })
+        imported.push(shot)
+      }
+      return imported
+    }
     const items = Array.isArray(parsed) ? parsed : [parsed]
     const imported = []
     for (const item of items) {
@@ -577,7 +976,18 @@ export class CinemaStore {
       fallbackReason: typeof record.fallbackReason === 'string' ? record.fallbackReason : '',
       fastStop: record.fastStop !== false,
       telemetry: record.telemetry && typeof record.telemetry === 'object' ? { ...record.telemetry } : null,
+      takeDir: record.takeDir || null,
+      exportDir: record.exportDir || null,
+      exportMasterPath: record.exportMasterPath || null,
+      manifestPath: record.manifestPath || null,
       outputPath: record.outputPath || '',
+      cleanPlatePath: record.cleanPlatePath || null,
+      audioWavPath: record.audioWavPath || null,
+      stemsDir: record.stemsDir || null,
+      audioMode: record.audioMode || null,
+      audioPeakDb: Number.isFinite(Number(record.audioPeakDb)) ? Number(record.audioPeakDb) : null,
+      overlaysApplied: Number(record.overlaysApplied) || 0,
+      metaPath: record.metaPath || null,
       artifactUrl: record.artifactUrl || null,
       framesWritten: Number(record.framesWritten) || 0,
       framesDropped: Number(record.framesDropped) || 0,

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CinemaBridge } from './bridge.mjs'
 import { CinemaOrchestrator } from './orchestrator.mjs'
@@ -74,29 +74,90 @@ function isAllowedStoragePath(targetPath) {
   if (isInsideDir(targetPath, hostApi.context.dataDir)) return true
   const customOut = store?.getSettings()?.outputDir
   if (customOut && isInsideDir(targetPath, customOut)) return true
+  // Also allow locating any historical Take whose exportDir / takeDir was recorded before outputDir changed
+  if (store) {
+    for (const take of store.listTakes(200)) {
+      if (take.exportDir && isInsideDir(targetPath, take.exportDir)) return true
+      if (take.takeDir && isInsideDir(targetPath, take.takeDir)) return true
+    }
+  }
   return false
 }
 
+/** Resolve the user-facing target path inside a Take's unified bundle (preferring custom exportDir if present). */
+export function resolveTakeTargetPath(take, target = 'master') {
+  if (!take || typeof take !== 'object') return { path: '', selectFile: true }
+  const preferExport = Boolean(take.exportDir && existsSync(take.exportDir))
+  const baseDir = preferExport
+    ? take.exportDir
+    : (take.takeDir && existsSync(take.takeDir) ? take.takeDir : (take.outputPath ? dirname(take.outputPath) : ''))
+
+  if (target === 'folder') {
+    return { path: baseDir || '', selectFile: false }
+  }
+  if (target === 'stems') {
+    const stemsCandidate = preferExport && take.stemsDir ? join(baseDir, basename(take.stemsDir)) : take.stemsDir
+    if (stemsCandidate && existsSync(stemsCandidate)) return { path: stemsCandidate, selectFile: false }
+    return { path: baseDir || '', selectFile: false }
+  }
+  if (target === 'clean') {
+    const cleanCandidate = preferExport && take.cleanPlatePath ? join(baseDir, basename(take.cleanPlatePath)) : take.cleanPlatePath
+    if (cleanCandidate && existsSync(cleanCandidate)) return { path: cleanCandidate, selectFile: true }
+    return { path: baseDir || '', selectFile: false }
+  }
+  if (target === 'meta') {
+    const metaCandidate = preferExport && take.metaPath ? join(baseDir, basename(take.metaPath)) : take.metaPath
+    if (metaCandidate && existsSync(metaCandidate)) return { path: metaCandidate, selectFile: true }
+    return { path: baseDir || '', selectFile: false }
+  }
+  // Default: 'master'
+  const masterCandidate = preferExport && take.exportMasterPath ? take.exportMasterPath : take.outputPath
+  if (masterCandidate && existsSync(masterCandidate)) return { path: masterCandidate, selectFile: true }
+  if (baseDir && existsSync(baseDir)) return { path: baseDir, selectFile: false }
+  return { path: masterCandidate || '', selectFile: true }
+}
+
 export function openInExplorer(targetPath, { selectFile = false } = {}) {
+  if (!targetPath || typeof targetPath !== 'string' || !targetPath.trim()) {
+    return { ok: false, error: '目标路径为空' }
+  }
   const abs = resolve(targetPath)
   if (!isAllowedStoragePath(abs)) {
     return { ok: false, error: '目标路径不在允许的插件存储目录内' }
   }
-  if (!selectFile) {
-    mkdirSync(abs, { recursive: true })
-  } else if (!existsSync(abs)) {
-    return { ok: false, error: '找不到指定的成片文件，可能已被移动或删除' }
+  let effectiveSelect = Boolean(selectFile)
+  let effectivePath = abs
+  if (!effectiveSelect) {
+    if (existsSync(effectivePath)) {
+      try {
+        if (statSync(effectivePath).isFile()) {
+          effectiveSelect = true
+        }
+      } catch {
+        // ignore stat errors
+      }
+    } else {
+      mkdirSync(effectivePath, { recursive: true })
+    }
+  } else if (!existsSync(effectivePath)) {
+    const parent = dirname(effectivePath)
+    if (existsSync(parent) && isAllowedStoragePath(parent)) {
+      effectivePath = parent
+      effectiveSelect = false
+    } else {
+      return { ok: false, error: '找不到指定的成片文件，可能已被移动或删除' }
+    }
   }
 
   try {
-    const args = selectFile ? [`/select,${abs}`] : [abs]
+    const args = effectiveSelect ? [`/select,${effectivePath}`] : [effectivePath]
     const child = spawn('explorer.exe', args, {
       shell: false,
       detached: true,
       stdio: 'ignore'
     })
     child.unref()
-    return { ok: true, path: abs }
+    return { ok: true, path: effectivePath, selected: effectiveSelect }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
   }
@@ -200,34 +261,41 @@ async function refreshEnvironment({ probeLive = true } = {}) {
   }
 }
 
+let healthPollInFlight = false
+
 function startHealthPolling() {
   stopHealthPolling()
   healthPollTimer = setInterval(async () => {
-    if (!hostApi || !store || !bridge) return
+    if (!hostApi || !store || !bridge || healthPollInFlight) return
     if (orchestrator?.getJobSnapshot().active) return
-    const prevKey = JSON.stringify({
-      inst: runtime.instances.map((i) => `${i.instanceId}:${i.state}:${i.gamePid}`),
-      nc: runtime.health.nativeConnected,
-      nb: runtime.health.nativeBackend,
-      d12: runtime.health.d3d12Available,
-      d11: runtime.health.d3d11Available,
-      gl: runtime.health.openglAvailable,
-      nr: runtime.health.nativeResolution,
-      pr: runtime.health.packReady
-    })
-    await refreshEnvironment({ probeLive: true }).catch(() => {})
-    const nextKey = JSON.stringify({
-      inst: runtime.instances.map((i) => `${i.instanceId}:${i.state}:${i.gamePid}`),
-      nc: runtime.health.nativeConnected,
-      nb: runtime.health.nativeBackend,
-      d12: runtime.health.d3d12Available,
-      d11: runtime.health.d3d11Available,
-      gl: runtime.health.openglAvailable,
-      nr: runtime.health.nativeResolution,
-      pr: runtime.health.packReady
-    })
-    if (nextKey !== prevKey) {
-      await broadcastState().catch(() => {})
+    healthPollInFlight = true
+    try {
+      const prevKey = JSON.stringify({
+        inst: runtime.instances.map((i) => `${i.instanceId}:${i.state}:${i.gamePid}`),
+        nc: runtime.health.nativeConnected,
+        nb: runtime.health.nativeBackend,
+        d12: runtime.health.d3d12Available,
+        d11: runtime.health.d3d11Available,
+        gl: runtime.health.openglAvailable,
+        nr: runtime.health.nativeResolution,
+        pr: runtime.health.packReady
+      })
+      await refreshEnvironment({ probeLive: true }).catch(() => {})
+      const nextKey = JSON.stringify({
+        inst: runtime.instances.map((i) => `${i.instanceId}:${i.state}:${i.gamePid}`),
+        nc: runtime.health.nativeConnected,
+        nb: runtime.health.nativeBackend,
+        d12: runtime.health.d3d12Available,
+        d11: runtime.health.d3d11Available,
+        gl: runtime.health.openglAvailable,
+        nr: runtime.health.nativeResolution,
+        pr: runtime.health.packReady
+      })
+      if (nextKey !== prevKey) {
+        await broadcastState().catch(() => {})
+      }
+    } finally {
+      healthPollInFlight = false
     }
   }, HEALTH_POLL_INTERVAL_MS)
   if (typeof healthPollTimer.unref === 'function') {
@@ -244,6 +312,7 @@ function stopHealthPolling() {
 
 function buildIframeStateMessage(extra = {}) {
   const shots = store ? store.listShots() : []
+  const groups = store ? store.listGroups() : []
   const takes = store ? store.listTakes(50) : []
   const settings = store ? store.getSettings() : {}
   if (extra.selectedShotId !== undefined) {
@@ -263,6 +332,7 @@ function buildIframeStateMessage(extra = {}) {
     type: 'cinema:state',
     payload: {
       shots,
+      groups,
       takes,
       projects: runtime.projects,
       instances: runtime.instances,
@@ -274,7 +344,8 @@ function buildIframeStateMessage(extra = {}) {
       selectedTakeId: runtime.selectedTakeId,
       autoFitSpline: Boolean(extra.autoFitSpline),
       statusMessage: extra.statusMessage || '',
-      toast: extra.toast || null
+      toast: extra.toast || null,
+      previewStarted: extra.previewStarted || null
     }
   }
 }
@@ -502,7 +573,7 @@ export async function onViewAction({ viewId, action, payload = {}, projectId }) 
     case 'studio:refresh':
     case 'hub:refresh': {
       const reloaded = store.reloadShotsIfChanged()
-      if (reloaded) appendLog('检测到 shots.json 外部变更，已自动热重载镜头库')
+      if (reloaded) appendLog('检测到 shots.json / groups.json 外部变更，已自动热重载镜头库')
       await refreshEnvironment({ probeLive: true })
       await ensureTakeArtifacts(viewId || 'cinema-studio')
       return broadcastState({
@@ -514,6 +585,9 @@ export async function onViewAction({ viewId, action, payload = {}, projectId }) 
     case 'shot:select': {
       if (typeof p.shotId === 'string' && store.getShot(p.shotId)) {
         runtime.selectedShotId = p.shotId
+        if (store.getSettings().show3dPath) {
+          void orchestrator.sync3dPath(runtime.selectedInstanceId, p.shotId, 0).catch(() => {})
+        }
       }
       return { ok: true, selectedShotId: runtime.selectedShotId }
     }
@@ -559,13 +633,18 @@ export async function onViewAction({ viewId, action, payload = {}, projectId }) 
 
     case 'files:revealTake': {
       const take = p.takeId ? store.listTakes(200).find((t) => t.id === p.takeId) : null
-      const filePath = take?.outputPath || p.path || ''
-      if (!filePath) return { ok: false, error: '未指定成片路径' }
-      const res = openInExplorer(filePath, { selectFile: true })
-      appendLog(res.ok ? `已在文件夹中定位成片：${res.path}` : `定位成片失败：${res.error}`)
+      const target = typeof p.target === 'string' ? p.target : 'master'
+      const resolved = take
+        ? resolveTakeTargetPath(take, target)
+        : { path: p.path || '', selectFile: target !== 'folder' && target !== 'stems' }
+      if (!resolved.path) return { ok: false, error: '未指定成片路径' }
+      const res = openInExplorer(resolved.path, { selectFile: resolved.selectFile })
+      const labelMap = { folder: '成片交付目录', clean: 'Clean Plate 纯净底片', stems: '分轨目录 (stems)', meta: '相机元数据', master: '成片文件' }
+      const lbl = labelMap[target] || '成片文件'
+      appendLog(res.ok ? `已定位${lbl}：${res.path}` : `定位${lbl}失败：${res.error}`)
       await broadcastState({
-        statusMessage: res.ok ? `已定位：${res.path}` : res.error,
-        toast: { tone: res.ok ? 'info' : 'error', text: res.ok ? '已在文件夹中定位该成片' : res.error }
+        statusMessage: res.ok ? `已定位${lbl}：${res.path}` : res.error,
+        toast: { tone: res.ok ? 'info' : 'error', text: res.ok ? `已在资源管理器打开${lbl}` : res.error }
       })
       return res
     }
@@ -591,6 +670,10 @@ export async function onViewAction({ viewId, action, payload = {}, projectId }) 
     case 'shot:update': {
       const updated = store.updateShot(p.shotId, p.patch || p)
       if (!updated) return { ok: false, error: '镜头不存在' }
+      runtime.selectedShotId = updated.id
+      if (store.getSettings().show3dPath) {
+        void orchestrator.sync3dPath(runtime.selectedInstanceId, updated.id, 0).catch(() => {})
+      }
       return broadcastState({ statusMessage: `镜头已更新：${updated.name}` })
     }
 
@@ -603,23 +686,163 @@ export async function onViewAction({ viewId, action, payload = {}, projectId }) 
     }
 
     case 'shot:import': {
-      const imported = store.importShotJson(p.jsonText, p.projectId ?? runtime.selectedProjectId)
+      let imported
+      try {
+        imported = store.importShotJson(p.jsonText, p.projectId ?? runtime.selectedProjectId)
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        return { ok: false, error: `导入失败：JSON 格式无效 (${errMsg})` }
+      }
+      if (!Array.isArray(imported) || imported.length === 0) {
+        return { ok: false, error: '未在 JSON 中解析到有效的镜头数据' }
+      }
       const firstId = imported[0]?.id || runtime.selectedShotId
       return broadcastState({
         selectedShotId: firstId,
+        autoFitSpline: true,
         statusMessage: `已导入 ${imported.length} 个镜头`,
         toast: { tone: 'success', text: `已导入 ${imported.length} 个镜头` }
+      })
+    }
+
+    case 'group:create': {
+      const grp = store.createGroup({
+        name: p.name,
+        color: p.color,
+        projectId: p.projectId ?? runtime.selectedProjectId
+      })
+      appendLog(`新建镜头分组：${grp.name}`)
+      return broadcastState({
+        statusMessage: `已新建分组：${grp.name}`,
+        toast: { tone: 'success', text: `已新建分组「${grp.name}」` }
+      })
+    }
+
+    case 'group:update': {
+      const updated = store.updateGroup(p.groupId, p.patch || p)
+      if (!updated) return { ok: false, error: '分组不存在' }
+      return broadcastState({ statusMessage: `已更新分组：${updated.name}` })
+    }
+
+    case 'group:delete': {
+      store.deleteGroup(p.groupId)
+      return broadcastState({
+        statusMessage: '分组已删除（原组内镜头保留至未分组）',
+        toast: { tone: 'info', text: '分组已删除，镜头保留在未分组' }
+      })
+    }
+
+    case 'group:moveShot': {
+      const moved = store.moveShotToGroup(p.shotId, p.groupId || null, p.order ?? null)
+      if (!moved) return { ok: false, error: '镜头不存在' }
+      return broadcastState({ statusMessage: `已移动镜头「${moved.name}」` })
+    }
+
+    case 'group:previewSequence': {
+      const res = await orchestrator.previewGroupSequence(p.instanceId || runtime.selectedInstanceId, p.groupId)
+      await broadcastState({
+        statusMessage: res.ok ? `整组序列预览中 (${res.shotCount} 镜头)` : res.error,
+        toast: { tone: res.ok ? 'info' : 'error', text: res.ok ? `已启动整组连播预览 (${res.shotCount} 镜头)` : res.error }
+      })
+      return res
+    }
+
+    case 'shot:retime': {
+      const res = orchestrator.retimeShot(p.shotId || runtime.selectedShotId, p.op, p.value)
+      if (!res.ok) return res
+      if (store.getSettings().show3dPath) {
+        await orchestrator.sync3dPath(p.instanceId || runtime.selectedInstanceId, res.shot.id).catch(() => {})
+      }
+      return broadcastState({
+        statusMessage: `已重定时镜头：${res.shot.name} (${res.shot.duration.toFixed(2)}s)`,
+        toast: { tone: 'success', text: `已完成镜头重定时 (${res.shot.duration.toFixed(2)}s)` }
+      })
+    }
+
+    case 'director:createOrbitHelix': {
+      const res = await orchestrator.createOrbitHelixShot(p.instanceId || runtime.selectedInstanceId, {
+        ...p,
+        projectId: p.projectId ?? runtime.selectedProjectId
+      })
+      if (!res.ok) return res
+      runtime.selectedShotId = res.shot.id
+      return broadcastState({
+        selectedShotId: res.shot.id,
+        autoFitSpline: true,
+        statusMessage: `已生成螺旋环绕镜头：${res.shot.name}`,
+        toast: { tone: 'success', text: '已生成螺旋环绕 (Orbit Helix) 镜头' }
+      })
+    }
+
+    case 'director:overwriteKeyframe': {
+      const shotId = p.shotId || runtime.selectedShotId
+      const res = await orchestrator.overwriteKeyframeFromGame(p.instanceId || runtime.selectedInstanceId, shotId, p.keyframeId)
+      const stateMsg = await broadcastState({
+        statusMessage: res.ok ? '已用当前游戏机位覆写关键帧' : res.error,
+        toast: { tone: res.ok ? 'success' : 'error', text: res.ok ? '已覆写当前关键帧机位' : res.error }
+      })
+      return res.ok ? stateMsg : res
+    }
+
+    case 'director:jumpToKeyframe': {
+      const shotId = p.shotId || runtime.selectedShotId
+      const res = await orchestrator.jumpToKeyframe(p.instanceId || runtime.selectedInstanceId, shotId, p.keyframeId)
+      await broadcastState({
+        statusMessage: res.ok ? '游戏机位已对齐到该关键帧' : res.error,
+        toast: { tone: res.ok ? 'info' : 'error', text: res.ok ? '已将游戏相机飞到此关键帧机位' : res.error }
+      })
+      return res
+    }
+
+    case 'director:pickLookAt': {
+      const shotId = p.shotId || runtime.selectedShotId
+      const res = await orchestrator.pickLookAtForKeyframe(p.instanceId || runtime.selectedInstanceId, shotId, p.keyframeId)
+      const stateMsg = await broadcastState({
+        statusMessage: res.ok ? '已拾取准星 Look-At 目标' : res.error,
+        toast: { tone: res.ok ? 'success' : 'error', text: res.ok ? '已将准星目标写入 Look-At' : res.error }
+      })
+      return res.ok ? stateMsg : res
+    }
+
+    case 'director:toggle3dPath': {
+      const shotId = p.shotId || runtime.selectedShotId
+      const res = await orchestrator.set3dPathEnabled(
+        p.instanceId || runtime.selectedInstanceId,
+        shotId,
+        Boolean(p.enabled),
+        p.selectedKfIndex ?? 0
+      )
+      return broadcastState({
+        statusMessage: p.enabled ? '已开启游戏内 3D 轨道可视化' : '已关闭游戏内 3D 轨道',
+        toast: { tone: res.ok === false ? 'warning' : 'info', text: p.enabled ? '已开启游戏内 3D 路径与视锥' : '已隐藏游戏内 3D 路径' }
+      })
+    }
+
+    case 'director:toggleGuides': {
+      const res = await orchestrator.setGuidesEnabled(p.instanceId || runtime.selectedInstanceId, Boolean(p.enabled))
+      return broadcastState({
+        statusMessage: p.enabled ? '已开启构图参考线' : '已关闭构图参考线',
+        toast: { tone: res.ok === false ? 'warning' : 'info', text: p.enabled ? '已开启三分法/2.39:1 构图安全框' : '已关闭构图参考线' }
       })
     }
 
     case 'keyframe:upsert': {
       const res = store.upsertKeyframe(p.shotId, p.keyframe)
       if (!res) return { ok: false, error: '镜头不存在' }
+      if (res.shot?.id) runtime.selectedShotId = res.shot.id
+      if (store.getSettings().show3dPath && res.shot?.id) {
+        const kfIdx = Math.max(0, res.shot.keyframes.findIndex((k) => k.id === res.keyframe.id))
+        void orchestrator.sync3dPath(runtime.selectedInstanceId, res.shot.id, kfIdx).catch(() => {})
+      }
       return broadcastState({ statusMessage: `已保存关键帧 t=${res.keyframe.t.toFixed(2)}s` })
     }
 
     case 'keyframe:delete': {
       store.deleteKeyframe(p.shotId, p.keyframeId)
+      if (p.shotId) runtime.selectedShotId = p.shotId
+      if (store.getSettings().show3dPath && p.shotId) {
+        void orchestrator.sync3dPath(runtime.selectedInstanceId, p.shotId, 0).catch(() => {})
+      }
       return broadcastState({ statusMessage: '关键帧已删除' })
     }
 
@@ -632,6 +855,20 @@ export async function onViewAction({ viewId, action, payload = {}, projectId }) 
     case 'cue:delete': {
       store.deleteCue(p.shotId, p.cueId)
       return broadcastState({ statusMessage: 'Cue 已删除' })
+    }
+
+    case 'overlay:upsert': {
+      const res = store.upsertOverlay(p.shotId || runtime.selectedShotId, p.overlay || p)
+      if (!res) return { ok: false, error: '镜头不存在' }
+      return broadcastState({
+        statusMessage: `已保存叠层：${res.overlay.name}`,
+        toast: { tone: 'success', text: `已保存叠层「${res.overlay.name}」` }
+      })
+    }
+
+    case 'overlay:delete': {
+      store.deleteOverlay(p.shotId || runtime.selectedShotId, p.overlayId)
+      return broadcastState({ statusMessage: '叠层已删除' })
     }
 
     case 'take:delete': {
@@ -723,11 +960,25 @@ export async function onViewAction({ viewId, action, payload = {}, projectId }) 
     }
 
     case 'director:preview': {
-      return orchestrator.previewShot(
+      const res = await orchestrator.previewShot(
         p.instanceId || runtime.selectedInstanceId,
         p.shotId || runtime.selectedShotId,
-        p.startAt ?? 0
+        p.startAt ?? 0,
+        { leadInSec: p.leadInSec, autoFocus: p.autoFocus }
       )
+      if (res.ok) {
+        await broadcastState({
+          statusMessage: `预览中 (start=${Number(res.startT || 0).toFixed(2)}s, leadIn=${Number(res.leadInSec || 0).toFixed(2)}s)`,
+          previewStarted: {
+            shotId: p.shotId || runtime.selectedShotId,
+            startT: res.startT ?? 0,
+            leadInSec: res.leadInSec ?? 0,
+            duration: res.duration ?? 0,
+            ts: Date.now()
+          }
+        })
+      }
+      return res
     }
 
     case 'director:seek': {
@@ -773,6 +1024,7 @@ export async function onViewAction({ viewId, action, payload = {}, projectId }) 
       return orchestrator.startBatch({
         instanceId: p.instanceId || runtime.selectedInstanceId,
         shotIds: p.shotIds || [],
+        groupId: p.groupId || null,
         viewId: viewId || 'cinema-studio',
         overrides: p.overrides || {}
       })
@@ -812,7 +1064,70 @@ export async function onMcpToolCall(toolName, args = {}) {
         appendLog('MCP list_shots 检测到 shots.json 外部变更，已自动热重载并推送界面')
         await pushStudioState({ statusMessage: '已从磁盘热重载镜头库' })
       }
-      return { ok: true, shots: store.listShots(a.projectId || null), reloaded }
+      let shots = store.listShots(a.projectId || null)
+      if (a.groupId) shots = shots.filter((s) => s.groupId === a.groupId)
+      if (a.tag) shots = shots.filter((s) => Array.isArray(s.tags) && s.tags.includes(a.tag))
+      return { ok: true, shots, groups: store.listGroups(a.projectId || null), reloaded }
+    }
+    case 'list_groups': {
+      store.reloadShotsIfChanged()
+      return { ok: true, groups: store.listGroups(a.projectId || null) }
+    }
+    case 'save_group': {
+      store.reloadShotsIfChanged()
+      const saved = store.saveGroup({
+        ...(a.id ? { id: a.id } : {}),
+        name: a.name,
+        color: a.color,
+        projectId: a.projectId ?? runtime.selectedProjectId,
+        order: a.order
+      })
+      appendLog(`MCP 保存镜头分组「${saved.name}」(${saved.id})`)
+      await pushStudioState({
+        statusMessage: `已同步分组：${saved.name}`,
+        toast: { tone: 'success', text: `已同步分组「${saved.name}」` }
+      })
+      return { ok: true, group: saved }
+    }
+    case 'delete_group': {
+      store.reloadShotsIfChanged()
+      const groupId = typeof a.groupId === 'string' ? a.groupId.trim() : ''
+      if (!groupId) return { ok: false, error: '必须提供要删除的 groupId' }
+      const deleted = store.deleteGroup(groupId)
+      if (!deleted) return { ok: false, error: `找不到分组：${groupId}` }
+      await pushStudioState({
+        statusMessage: '已从 MCP 删除镜头分组',
+        toast: { tone: 'info', text: '已删除镜头分组（镜头已移至未分组）' }
+      })
+      return { ok: true, deleted, groupId }
+    }
+    case 'toggle_3d_path': {
+      const shotId = a.shotId || runtime.selectedShotId || store.listShots()[0]?.id
+      const res = await orchestrator.set3dPathEnabled(
+        a.instanceId || runtime.selectedInstanceId,
+        shotId,
+        a.enabled !== false,
+        a.selectedKfIndex ?? 0
+      )
+      await pushStudioState({
+        statusMessage: a.enabled !== false ? '已从 MCP 开启游戏内 3D 轨道' : '已从 MCP 隐藏游戏内 3D 轨道'
+      })
+      return res
+    }
+    case 'focus_keyframe': {
+      const shotId = a.shotId || runtime.selectedShotId || store.listShots()[0]?.id
+      if (!shotId) return { ok: false, error: '未提供或未找到可用镜头 ID' }
+      const shot = store.getShot(shotId)
+      if (!shot) return { ok: false, error: `找不到镜头：${shotId}` }
+      let kfId = a.keyframeId
+      if (!kfId && Number.isFinite(Number(a.keyframeIndex))) {
+        const idx = Math.max(0, Math.min(shot.keyframes.length - 1, Math.round(Number(a.keyframeIndex))))
+        kfId = shot.keyframes[idx]?.id
+      }
+      if (!kfId) kfId = shot.keyframes[0]?.id
+      if (!kfId) return { ok: false, error: '镜头没有关键帧' }
+      const res = await orchestrator.jumpToKeyframe(a.instanceId || runtime.selectedInstanceId, shotId, kfId)
+      return res
     }
     case 'save_shot': {
       store.reloadShotsIfChanged()
@@ -825,10 +1140,16 @@ export async function onMcpToolCall(toolName, args = {}) {
         ...(requestedId ? { id: requestedId } : {}),
         name: a.name,
         description: a.description,
+        notes: a.notes,
         projectId: a.projectId,
+        groupId: a.groupId,
+        order: a.order,
+        tags: a.tags,
         interpolation: a.interpolation,
+        constantSpeed: a.constantSpeed,
         keyframes: a.keyframes,
-        cues: a.cues
+        cues: a.cues,
+        overlays: a.overlays
       })
       const selectInUi = a.selectInUi !== false
       if (selectInUi) {
@@ -840,6 +1161,9 @@ export async function onMcpToolCall(toolName, args = {}) {
         if (inst) {
           const loadRes = await orchestrator.loadShotToGame(inst.instanceId, saved.id).catch(() => ({ ok: false }))
           pushedToGame = Boolean(loadRes?.ok)
+          if (store.getSettings().show3dPath) {
+            void orchestrator.sync3dPath(inst.instanceId, saved.id, 0).catch(() => {})
+          }
         }
       }
       appendLog(`MCP ${existed ? '更新' : '新建'}镜头「${saved.name}」(${saved.id}, ${saved.keyframes.length} 帧)`)
@@ -856,6 +1180,36 @@ export async function onMcpToolCall(toolName, args = {}) {
         selectedInUi: selectInUi,
         pushedToGame
       }
+    }
+    case 'save_overlay': {
+      store.reloadShotsIfChanged()
+      const shotId = a.shotId || runtime.selectedShotId || store.listShots()[0]?.id
+      if (!shotId) return { ok: false, error: '未提供或未找到可用镜头 ID' }
+      if (!a.overlay || typeof a.overlay !== 'object' || Array.isArray(a.overlay)) {
+        return { ok: false, error: 'overlay 参数必须为有效的对象' }
+      }
+      const res = store.upsertOverlay(shotId, a.overlay)
+      if (!res) return { ok: false, error: `找不到镜头：${shotId}` }
+      appendLog(`MCP 保存叠层「${res.overlay.name}」至镜头 ${shotId}`)
+      await pushStudioState({
+        selectedShotId: shotId,
+        statusMessage: `已从 MCP 同步叠层：${res.overlay.name}`,
+        toast: { tone: 'success', text: `已同步叠层「${res.overlay.name}」` }
+      })
+      return { ok: true, shotId, overlay: res.overlay }
+    }
+    case 'delete_overlay': {
+      store.reloadShotsIfChanged()
+      const shotId = a.shotId || runtime.selectedShotId || store.listShots()[0]?.id
+      const overlayId = typeof a.overlayId === 'string' ? a.overlayId.trim() : ''
+      if (!shotId || !overlayId) return { ok: false, error: '必须提供 shotId 与 overlayId' }
+      const updated = store.deleteOverlay(shotId, overlayId)
+      if (!updated) return { ok: false, error: `找不到镜头：${shotId}` }
+      await pushStudioState({
+        selectedShotId: shotId,
+        statusMessage: '已从 MCP 删除叠层'
+      })
+      return { ok: true, shotId, overlayId, remaining: (updated.overlays || []).length }
     }
     case 'delete_shot': {
       store.reloadShotsIfChanged()
@@ -1008,7 +1362,14 @@ export async function onMcpToolCall(toolName, args = {}) {
         await pushStudioState({
           selectedShotId: shotId,
           statusMessage: '已从 MCP 启动游戏内实时预览',
-          toast: { tone: 'info', text: '已从 MCP 启动游戏内实时预览' }
+          toast: { tone: 'info', text: '已从 MCP 启动游戏内实时预览' },
+          previewStarted: {
+            shotId,
+            startT: res.startT ?? 0,
+            leadInSec: res.leadInSec ?? 0,
+            duration: res.duration ?? 0,
+            ts: Date.now()
+          }
         })
       }
       return res
@@ -1031,7 +1392,13 @@ export async function onMcpToolCall(toolName, args = {}) {
         warmupChunks: a.warmupChunks,
         warmupSec: a.warmupSec,
         exactFrameStop: a.exactFrameStop,
-        watchdogMs: a.watchdogMs
+        watchdogMs: a.watchdogMs,
+        recordAudio: a.recordAudio,
+        audioProcessOnly: a.audioProcessOnly,
+        audioExportMode: a.audioExportMode,
+        bgmPath: a.bgmPath,
+        bgmGainDb: a.bgmGainDb,
+        exportCleanPlate: a.exportCleanPlate
       })) {
         if (v !== undefined) overrides[k] = v
       }
@@ -1041,21 +1408,14 @@ export async function onMcpToolCall(toolName, args = {}) {
         viewId: 'cinema-studio',
         overrides
       })
-      const wdTriggers = Number(res.take?.watchdogTriggers ?? 0)
-      const pipeLabel = res.take?.activePipeline === 'nvenc_zerocopy' ? 'NVENC 零拷贝' : '标准管道'
-      const okMsg =
-        wdTriggers > 0
-          ? `已从 MCP 完成录制：${res.take?.shotName || shotId} (${pipeLabel}，触发看门狗 ${wdTriggers} 次)`
-          : `已从 MCP 完成录制：${res.take?.shotName || shotId} (${pipeLabel})`
-      await pushStudioState({
-        selectedShotId: shotId,
-        selectedTakeId: res.take?.id,
-        statusMessage: res.ok ? okMsg : `MCP 录制未完成：${res.error || '已取消'}`,
-        toast: {
-          tone: res.ok ? (wdTriggers > 0 ? 'warning' : 'success') : 'error',
-          text: res.ok ? okMsg : `MCP 录制未完成：${res.error || '已取消'}`
-        }
-      })
+      if (!res.ok) {
+        const failMsg = `MCP 录制未完成：${res.error || '已取消'}`
+        await pushStudioState({
+          selectedShotId: shotId,
+          statusMessage: failMsg,
+          toast: { tone: 'error', text: failMsg }
+        })
+      }
       return res
     }
     case 'stop_recording': {
