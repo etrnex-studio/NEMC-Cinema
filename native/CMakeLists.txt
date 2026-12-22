@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(nemc_cinema_native VERSION 0.2.0 LANGUAGES C CXX)
+project(nemc_cinema_native VERSION 0.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -48,7 +48,7 @@ endif()
 # 3. nemc_cinema_mcdk.dll (MCDK Host Plugin)
 mcdk_add_plugin(nemc_cinema_mcdk
     ID               etrnex.nemc-cinema
-    VERSION          0.2.0
+    VERSION          0.4.0
     SOURCES
         mcdk_plugin/main.cpp
         mcdk_plugin/injector.cpp
@@ -74,6 +74,8 @@ add_library(nemc_cinema_hook SHARED
     hook/virtual_clock.cpp
     hook/ffmpeg_pipe.cpp
     hook/nvenc_encoder.cpp
+    hook/audio_capture.cpp
+    hook/fmod_capture.cpp
     hook/dxgi_capture.cpp
     hook/pipe_server.cpp
 )

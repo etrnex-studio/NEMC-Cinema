@@ -6,14 +6,16 @@
 
 #include <atomic>
 
+#include "audio_capture.hpp"
 #include "dxgi_capture.hpp"
+#include "fmod_capture.hpp"
 #include "pipe_server.hpp"
 #include "virtual_clock.hpp"
 
 namespace {
 
 HMODULE           gSelfModule = nullptr;
-HANDLE            gInitThread = nullptr;
+HANDLE            gInitDoneEvent = nullptr;
 std::atomic<bool> gInitStarted{false};
 std::atomic<bool> gReady{false};
 std::atomic<bool> gShuttingDown{false};
@@ -24,18 +26,24 @@ void initializeAll() {
     }
     MH_STATUS st = MH_Initialize();
     if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) {
+        if (gInitDoneEvent) SetEvent(gInitDoneEvent);
         return;
     }
 
     nemc_cinema::hook::VirtualClock::instance().installHooks();
     nemc_cinema::hook::DxgiCapture::instance().installHooks();
+    nemc_cinema::hook::FmodCapture::instance().installHooks();
     nemc_cinema::hook::PipeServer::instance().start();
     gReady.store(true, std::memory_order_release);
+    if (gInitDoneEvent) SetEvent(gInitDoneEvent);
 }
 
 void shutdownAll() {
     if (gShuttingDown.exchange(true, std::memory_order_acq_rel)) {
         return;
+    }
+    if (gInitDoneEvent) {
+        WaitForSingleObject(gInitDoneEvent, 3000);
     }
     if (!gInitStarted.load(std::memory_order_acquire)) {
         return;
@@ -43,6 +51,8 @@ void shutdownAll() {
     gReady.store(false, std::memory_order_release);
 
     nemc_cinema::hook::PipeServer::instance().stop();
+    nemc_cinema::hook::FmodCapture::instance().removeHooks();
+    nemc_cinema::hook::AudioCapture::instance().stopCapture();
     nemc_cinema::hook::DxgiCapture::instance().removeHooks();
     nemc_cinema::hook::VirtualClock::instance().removeHooks();
     MH_Uninitialize();
@@ -66,16 +76,19 @@ extern "C" __declspec(dllexport) void WINAPI NemcCinemaHookShutdown() {
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
     switch (reason) {
-    case DLL_PROCESS_ATTACH:
+    case DLL_PROCESS_ATTACH: {
         gSelfModule = hModule;
         DisableThreadLibraryCalls(hModule);
         // Never do heavy D3D11/MinHook/Pipe initialization inside loader lock!
-        gInitThread = CreateThread(nullptr, 0, &initThreadProc, nullptr, 0, nullptr);
-        if (gInitThread) {
-            CloseHandle(gInitThread);
-            gInitThread = nullptr;
+        gInitDoneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE initThread = CreateThread(nullptr, 0, &initThreadProc, nullptr, 0, nullptr);
+        if (initThread) {
+            CloseHandle(initThread);
+        } else if (gInitDoneEvent) {
+            SetEvent(gInitDoneEvent);
         }
         break;
+    }
 
     case DLL_PROCESS_DETACH:
         // Never wait on/join worker threads under the OS loader lock (can deadlock on FreeLibrary).

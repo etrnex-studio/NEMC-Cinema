@@ -122,6 +122,9 @@ public:
     void        setFrameStepMode(bool enabled, double fps, double watchdogMs = 0.0);
     double      setTimeScale(double scale);
     bool        setCaptureBackend(const std::string& backend, std::string& outEffectivePreferred, std::string& outError);
+    bool        focusGameWindow(std::string& outError);
+    bool        grabThumbnail(int maxWidth, int maxHeight, std::string& outDataUrl, int& outW, int& outH,
+                              std::string& outError);
 
     CaptureStatus status() const;
 
@@ -268,6 +271,7 @@ private:
     bool            mD3d11Observed     = false;
     bool            mD3d12Observed     = false;
     IDXGISwapChain* mObservedSwapChain = nullptr;
+    HWND            mObservedHwnd      = nullptr;
     int             mD3dWidth          = 0;
     int             mD3dHeight         = 0;
     DXGI_FORMAT     mD3dFormat         = DXGI_FORMAT_UNKNOWN;
@@ -400,6 +404,8 @@ private:
     ID3D12CommandAllocator*    mZcD3d12Alloc[kZcSlots]{};
     ID3D12GraphicsCommandList* mZcD3d12Cmd[kZcSlots]{};
     ID3D12Fence*               mZcD3d12Fence = nullptr;
+    HANDLE                     mZcD3d12FenceEvent = nullptr;
+    uint64_t                   mZcD3d12SlotFence[kZcSlots]{};
     ID3D11Device*              mZcD3d11Dev   = nullptr;
     ID3D11Texture2D*           mZcD3d11Tex[kZcSlots]{};
     ID3D11Texture2D*           mZcD3d11Resolve = nullptr;

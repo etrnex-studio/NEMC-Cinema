@@ -119,6 +119,7 @@ private:
     int64_t           mQpcFreq        = 10000000;
     int64_t           mStartRealQpc   = 0;
     int64_t           mStartVirtQpc   = 0;
+    uint64_t          mStartVirtFt    = 0;
 
     ClockCore                     mCore{};
     std::atomic<uint64_t>         mSeq{0};

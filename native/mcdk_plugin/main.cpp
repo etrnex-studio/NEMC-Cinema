@@ -60,10 +60,18 @@ std::string makeDetachedStatusResponse(uint32_t pid, const std::string& lastErro
     out["codec"]          = json::Value::makeString("");
     out["outputPath"]     = json::Value::makeString("");
     out["lastError"]      = json::Value::makeString(lastError);
-    out["zeroDrop"]        = json::Value::makeBool(true);
-    out["queueSlots"]      = json::Value::makeInt(0);
-    out["letterboxAspect"] = json::Value::makeNumber(0.0);
-    out["pipeName"]       = json::Value::makeString(pid ? proto::makePipeNameA(pid) : "");
+    out["zeroDrop"]          = json::Value::makeBool(true);
+    out["queueSlots"]        = json::Value::makeInt(0);
+    out["letterboxAspect"]   = json::Value::makeNumber(0.0);
+    out["activePipeline"]    = json::Value::makeString("pipe");
+    out["zeroCopyAvailable"] = json::Value::makeBool(false);
+    out["fallbackReason"]    = json::Value::makeString("");
+    out["fastStop"]          = json::Value::makeBool(true);
+    out["avgFrameGapMs"]     = json::Value::makeNumber(0.0);
+    out["avgPresentMs"]      = json::Value::makeNumber(0.0);
+    out["avgReadbackWaitMs"] = json::Value::makeNumber(0.0);
+    out["avgEncodeWaitMs"]   = json::Value::makeNumber(0.0);
+    out["pipeName"]          = json::Value::makeString(pid ? proto::makePipeNameA(pid) : "");
     return json::dump(out);
 }
 
@@ -106,10 +114,21 @@ bool sendPipeRequest(
         }
     }
 
-    // Build newline-delimited JSON RPC envelope.
+    // Build compact single-line NDJSON RPC envelope (pretty-printed argsJson must never split lines).
     std::string cleanArgs(argsJson);
     if (cleanArgs.empty() || cleanArgs == "null") {
         cleanArgs = "{}";
+    } else {
+        json::Value parsedArgs;
+        if (json::parse(cleanArgs, parsedArgs)) {
+            cleanArgs = json::dump(parsedArgs);
+        } else {
+            cleanArgs.erase(
+                std::remove_if(cleanArgs.begin(), cleanArgs.end(), [](char c) { return c == '\r' || c == '\n'; }),
+                cleanArgs.end()
+            );
+            if (cleanArgs.empty()) cleanArgs = "{}";
+        }
     }
     std::string payload = "{\"method\":" + json::escapeString(method) + ",\"params\":" + cleanArgs + "}\n";
 
@@ -204,11 +223,9 @@ bool sendPipeRequest(
 
     CloseHandle(ioEvent);
     CloseHandle(pipe);
-    if (!response.empty()) {
-        outResponse = std::move(response);
-        return true;
-    }
-    outError = "Hook pipe closed before returning a response";
+    outError = response.empty()
+        ? "Hook pipe closed before returning a response"
+        : "Hook pipe closed before complete NDJSON response";
     return false;
 }
 
@@ -260,6 +277,9 @@ public:
             std::string resp;
             std::string err;
             sendPipeRequest(pid, proto::kToolStopCapture, "{}", resp, err, 500, 5000);
+            sendPipeRequest(pid, proto::kToolStopAudioCapture, "{}", resp, err, 500, 3000);
+            sendPipeRequest(pid, proto::kToolFrameStepMode, "{\"enabled\":false}", resp, err, 500, 2000);
+            sendPipeRequest(pid, proto::kToolSetTimeScale, "{\"scale\":1.0}", resp, err, 500, 2000);
         }
         mGamePid.store(0, std::memory_order_release);
         mInjected.store(false, std::memory_order_release);
@@ -474,6 +494,102 @@ private:
             desc.annotations.idempotent = true;
             ctx.mcp().addTool(desc, [this, &ctx](std::string_view args, std::string_view) {
                 return invokeHookTool(ctx, proto::kToolSetCaptureBackend, args, 5000);
+            });
+        }
+
+        // 8. cinema_focus_window
+        {
+            mcdk::ToolDesc desc;
+            desc.name        = proto::kToolFocusWindow;
+            desc.description = "将当前 Minecraft 游戏窗口置于前台焦点，避免点击预览后手动切窗错过前半段运镜。";
+            desc.inputSchema = R"({"type":"object","properties":{},"additionalProperties":false})";
+            desc.annotations.title      = "置前 Minecraft 游戏窗口";
+            desc.annotations.idempotent = true;
+            ctx.mcp().addTool(desc, [this, &ctx](std::string_view args, std::string_view) {
+                return invokeHookTool(ctx, proto::kToolFocusWindow, args, 3000);
+            });
+        }
+
+        // 9. cinema_grab_thumbnail
+        {
+            mcdk::ToolDesc desc;
+            desc.name        = proto::kToolGrabThumbnail;
+            desc.description = "抓取当前游戏画面轻量缩略图（Base64 Data URL），用于关键帧分镜缩略图预览。";
+            desc.inputSchema = R"({
+                "type": "object",
+                "properties": {
+                    "maxWidth": { "type": "integer", "minimum": 64, "maximum": 320, "default": 240, "description": "缩略图最大宽度（像素，默认 240，上限 320）" },
+                    "maxHeight": { "type": "integer", "minimum": 36, "maximum": 180, "default": 135, "description": "缩略图最大高度（像素，默认 135，上限 180）" }
+                },
+                "additionalProperties": false
+            })";
+            desc.annotations.title    = "抓取游戏画面缩略图";
+            desc.annotations.readOnly = true;
+            ctx.mcp().addTool(desc, [this, &ctx](std::string_view args, std::string_view) {
+                return invokeHookTool(ctx, proto::kToolGrabThumbnail, args, 5000);
+            });
+        }
+
+        // 10. cinema_start_audio_capture
+        {
+            mcdk::ToolDesc desc;
+            desc.name        = proto::kToolStartAudioCapture;
+            desc.description = "启动游戏音频采集（自动优先 FMOD Master DSP 无损直采，支持 framestep 单遍 NOSOUND_NRT 1:1 音画锁步，自动回退进程级 WASAPI Loopback，写入 48kHz 立体声 WAV）。";
+            desc.inputSchema = R"({
+                "type": "object",
+                "properties": {
+                    "outputPath": { "type": "string", "minLength": 1, "description": "输出的 WAV 文件绝对路径" },
+                    "sampleRate": { "type": "integer", "minimum": 16000, "maximum": 96000, "default": 48000, "description": "采样率（默认 48000 Hz）" },
+                    "channels": { "type": "integer", "minimum": 1, "maximum": 2, "default": 2, "description": "声道数（默认 2 立体声）" },
+                    "processOnly": { "type": "boolean", "default": true, "description": "WASAPI 回退模式下是否仅采集 Minecraft 目标进程音频（默认 true）" },
+                    "audioSource": { "type": "string", "enum": ["auto", "fmod", "wasapi"], "default": "auto", "description": "音频采集源：auto（优先 FMOD DSP，不可用时回退 WASAPI）、fmod（强制 FMOD Master DSP）、wasapi（强制进程回环）" },
+                    "nrtLockstep": { "type": "boolean", "default": false, "description": "是否启用 FMOD NOSOUND_NRT 逐帧锁步离线混音（framestep 模式单遍 1:1 音画同步）" },
+                    "stepFps": { "type": "number", "minimum": 15, "maximum": 240, "default": 60, "description": "逐帧锁步模式下的目标视频帧率（默认 60）" }
+                },
+                "required": ["outputPath"],
+                "additionalProperties": false
+            })";
+            desc.annotations.title = "启动游戏音频采集";
+            ctx.mcp().addTool(desc, [this, &ctx](std::string_view args, std::string_view) {
+                return invokeHookTool(ctx, proto::kToolStartAudioCapture, args, 12000);
+            });
+        }
+
+        // 11. cinema_stop_audio_capture
+        {
+            mcdk::ToolDesc desc;
+            desc.name        = proto::kToolStopAudioCapture;
+            desc.description = "停止游戏音频采集、补齐 WAV 文件头（若启用了 NRT 锁步则无损恢复 WASAPI 输出）并返回写入帧数、时长与峰值/均方根电平。";
+            desc.inputSchema = R"({"type":"object","properties":{},"additionalProperties":false})";
+            desc.annotations.title = "停止游戏音频采集";
+            ctx.mcp().addTool(desc, [this, &ctx](std::string_view args, std::string_view) {
+                return invokeHookTool(ctx, proto::kToolStopAudioCapture, args, 10000);
+            });
+        }
+
+        // 12. cinema_audio_status
+        {
+            mcdk::ToolDesc desc;
+            desc.name        = proto::kToolAudioStatus;
+            desc.description = "查询当前音频采集器的录制状态、采集引擎（fmod_dsp / fmod_nrt / process_loopback / system_loopback）与实时电平。";
+            desc.inputSchema = R"({"type":"object","properties":{},"additionalProperties":false})";
+            desc.annotations.title    = "查询音频采集状态";
+            desc.annotations.readOnly = true;
+            ctx.mcp().addTool(desc, [this, &ctx](std::string_view args, std::string_view) {
+                return invokeHookTool(ctx, proto::kToolAudioStatus, args, 4000);
+            });
+        }
+
+        // 13. cinema_fmod_probe
+        {
+            mcdk::ToolDesc desc;
+            desc.name        = proto::kToolFmodProbe;
+            desc.description = "探测游戏内 FMOD 音频引擎状态（版本、当前输出驱动、采样率、DSP 缓冲区与 NRT 锁步统计）。";
+            desc.inputSchema = R"({"type":"object","properties":{},"additionalProperties":false})";
+            desc.annotations.title    = "探测 FMOD 音频引擎";
+            desc.annotations.readOnly = true;
+            ctx.mcp().addTool(desc, [this, &ctx](std::string_view args, std::string_view) {
+                return invokeHookTool(ctx, proto::kToolFmodProbe, args, 4000);
             });
         }
     }

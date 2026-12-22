@@ -30,6 +30,7 @@ private:
 
     std::atomic<bool> mRunning{false};
     std::atomic<int>  mActiveClients{0};
+    std::atomic<int>  mLastAudioBackend{0}; // 0=none, 1=fmod, 2=wasapi
     HANDLE            mStopEvent    = nullptr;
     HANDLE            mAcceptThread = nullptr;
     std::wstring      mPipeName;

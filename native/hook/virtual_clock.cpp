@@ -189,6 +189,7 @@ bool VirtualClock::installHooks() {
 
     mStartRealQpc = qpcNow.QuadPart;
     mStartVirtQpc = qpcNow.QuadPart;
+    mStartVirtFt  = ft64;
 
     seqWriteBegin();
     mCore                 = ClockCore{};
@@ -199,7 +200,7 @@ bool VirtualClock::installHooks() {
     mCore.realQpcAnchor   = qpcNow.QuadPart;
     mCore.virtQpcAnchor   = static_cast<double>(qpcNow.QuadPart);
     mCore.realFtAnchor    = ft64;
-    mCore.virtFtAnchor    = static_cast<double>(ft64);
+    mCore.virtFtAnchor    = 0.0; // 0-based offset from mStartVirtFt (avoids 57-bit double truncation)
     mCore.realTickAnchor  = tickNow;
     mCore.virtTickAnchor  = static_cast<double>(tickNow);
     seqWriteEnd();
@@ -321,6 +322,15 @@ void VirtualClock::removeHooks() {
     unhook(mTargetSysFt);
     unhook(mTargetQpc);
 
+    // Clear freed MinHook trampoline pointers so realQpc()/realTick64()/readRealFileTime() fall back safely.
+    gOrigTimeGetTime = nullptr;
+    gOrigTick32K32   = nullptr;
+    gOrigTick32      = nullptr;
+    gOrigTick64      = nullptr;
+    gOrigPreciseFt   = nullptr;
+    gOrigSysFt       = nullptr;
+    gOrigQpc         = nullptr;
+
     AcquireSRWLockExclusive(&mLock);
     mHooksInstalled = false;
     ReleaseSRWLockExclusive(&mLock);
@@ -409,7 +419,8 @@ void VirtualClock::reanchorLocked() noexcept {
     }
 
     const double lastQ = static_cast<double>(mLastQpc.load(std::memory_order_acquire));
-    const double lastF = static_cast<double>(mLastFt.load(std::memory_order_acquire));
+    const uint64_t lastFtAbs = mLastFt.load(std::memory_order_acquire);
+    const double lastF = lastFtAbs > mStartVirtFt ? static_cast<double>(lastFtAbs - mStartVirtFt) : 0.0;
     const double lastT = static_cast<double>(mLastTick.load(std::memory_order_acquire));
     if (c.virtQpcAnchor < lastQ)  c.virtQpcAnchor  = lastQ;
     if (c.virtFtAnchor < lastF)   c.virtFtAnchor   = lastF;
@@ -490,6 +501,10 @@ void VirtualClock::advanceStep(int frames) {
     if (frames <= 0) return;
     AcquireSRWLockExclusive(&mLock);
     ClockCore& c = mCore;
+    if (!c.frameStepMode) {
+        ReleaseSRWLockExclusive(&mLock);
+        return;
+    }
     mLockstepFrame += static_cast<uint64_t>(frames);
     const double totalDtSec = static_cast<double>(mLockstepFrame) / c.stepFps;
 
@@ -508,7 +523,9 @@ void VirtualClock::advanceStep(int frames) {
     double curF = c.virtFtAnchor   + lockstepOffset(c, af, 10000000.0);
     double curT = c.virtTickAnchor + lockstepOffset(c, at, 1000.0);
     curQ = std::max(curQ, static_cast<double>(mLastQpc.load(std::memory_order_acquire)));
-    curF = std::max(curF, static_cast<double>(mLastFt.load(std::memory_order_acquire)));
+    const uint64_t lastFtAbs = mLastFt.load(std::memory_order_acquire);
+    const double   lastFtOff = lastFtAbs > mStartVirtFt ? static_cast<double>(lastFtAbs - mStartVirtFt) : 0.0;
+    curF = std::max(curF, lastFtOff);
     curT = std::max(curT, static_cast<double>(mLastTick.load(std::memory_order_acquire)));
 
     double bQ = mLockstepBaseQpc  + totalDtSec * static_cast<double>(mQpcFreq);
@@ -572,7 +589,8 @@ uint64_t VirtualClock::computeVirtualFileTime(bool precise) const noexcept {
                                           static_cast<double>(c.pauseStartFt), static_cast<double>(c.pausedFtAccum));
         v += lockstepOffset(c, af, 10000000.0);
     }
-    return monotonicClamp<uint64_t>(mLastFt, static_cast<uint64_t>(v));
+    const uint64_t absFt = mStartVirtFt + static_cast<uint64_t>(v > 0.0 ? v : 0.0);
+    return monotonicClamp<uint64_t>(mLastFt, absFt);
 }
 
 uint64_t VirtualClock::computeVirtualTick64() const noexcept {

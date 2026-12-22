@@ -1,5 +1,7 @@
 #include "pipe_server.hpp"
+#include "audio_capture.hpp"
 #include "dxgi_capture.hpp"
+#include "fmod_capture.hpp"
 #include "virtual_clock.hpp"
 #include "../common/json_mini.hpp"
 #include "../common/protocol.hpp"
@@ -31,9 +33,16 @@ void putTelemetry(json::Value& out, const CaptureTelemetry& t) {
     out["avgEncodeWaitMs"]   = json::Value::makeNumber(t.avgEncodeWaitMs);
 }
 
-std::string buildStatusJson() {
+std::string buildStatusJson(int lastAudioBackend) {
     const auto st  = DxgiCapture::instance().status();
     const auto clk = VirtualClock::instance().snapshot();
+    const auto wasapiSt = AudioCapture::instance().status();
+    const bool useFmodStatus =
+        FmodCapture::instance().isRecording() ||
+        (!wasapiSt.recording && lastAudioBackend == 1);
+    const auto aud = useFmodStatus
+                         ? FmodCapture::instance().status()
+                         : wasapiSt;
 
     json::Value out = json::Value::makeObject();
     out["ok"]             = json::Value::makeBool(true);
@@ -79,6 +88,9 @@ std::string buildStatusJson() {
     out["zeroCopyAvailable"] = json::Value::makeBool(st.zeroCopyAvailable);
     out["fallbackReason"]    = json::Value::makeString(st.fallbackReason);
     out["fastStop"]          = json::Value::makeBool(st.fastStop);
+    out["audioRecording"]    = json::Value::makeBool(aud.recording);
+    out["audioMode"]         = json::Value::makeString(aud.captureMode);
+    out["fmodAvailable"]     = json::Value::makeBool(FmodCapture::instance().isSystemAvailable());
     putTelemetry(out, st.telemetry);
     return json::dump(out);
 }
@@ -162,11 +174,11 @@ void PipeServer::stop() {
         CloseHandle(mAcceptThread);
         mAcceptThread = nullptr;
     }
-    // Give active client threads a short grace period to exit.
-    for (int i = 0; i < 40 && mActiveClients.load(std::memory_order_acquire) > 0; ++i) {
+    // Give active client threads a grace period to exit before closing mStopEvent.
+    for (int i = 0; i < 200 && mActiveClients.load(std::memory_order_acquire) > 0; ++i) {
         Sleep(25);
     }
-    if (mStopEvent) {
+    if (mStopEvent && mActiveClients.load(std::memory_order_acquire) == 0) {
         CloseHandle(mStopEvent);
         mStopEvent = nullptr;
     }
@@ -341,7 +353,7 @@ std::string PipeServer::handleRequestJson(const std::string& requestLine) {
     }
 
     if (method == proto::kToolStatus || method == "status") {
-        return buildStatusJson();
+        return buildStatusJson(mLastAudioBackend.load(std::memory_order_acquire));
     }
 
     if (method == proto::kToolStartCapture || method == "start_capture") {
@@ -486,6 +498,173 @@ std::string PipeServer::handleRequestJson(const std::string& requestLine) {
         out["d3d11Available"]   = json::Value::makeBool(st.d3d11Available);
         out["d3d12Available"]   = json::Value::makeBool(st.d3d12Available);
         out["pixelFormat"]      = json::Value::makeString(st.pixelFormat);
+        return json::dump(out);
+    }
+
+    if (method == proto::kToolFocusWindow || method == "focus_window") {
+        std::string err;
+        if (!DxgiCapture::instance().focusGameWindow(err)) {
+            return buildErrorJson(err);
+        }
+        json::Value out = json::Value::makeObject();
+        out["ok"]      = json::Value::makeBool(true);
+        out["focused"] = json::Value::makeBool(true);
+        return json::dump(out);
+    }
+
+    if (method == proto::kToolGrabThumbnail || method == "grab_thumbnail") {
+        const int maxW = static_cast<int>(params->getInt("maxWidth", 240));
+        const int maxH = static_cast<int>(params->getInt("maxHeight", 135));
+        std::string dataUrl;
+        int w = 0, h = 0;
+        std::string err;
+        if (!DxgiCapture::instance().grabThumbnail(maxW, maxH, dataUrl, w, h, err)) {
+            return buildErrorJson(err);
+        }
+        json::Value out = json::Value::makeObject();
+        out["ok"]      = json::Value::makeBool(true);
+        out["width"]   = json::Value::makeInt(w);
+        out["height"]  = json::Value::makeInt(h);
+        out["dataUrl"] = json::Value::makeString(dataUrl);
+        return json::dump(out);
+    }
+
+    if (method == proto::kToolFmodProbe || method == "fmod_probe") {
+        const auto p = FmodCapture::instance().probe();
+        json::Value out = json::Value::makeObject();
+        out["ok"]              = json::Value::makeBool(true);
+        out["fmodLoaded"]      = json::Value::makeBool(p.fmodLoaded);
+        out["hookInstalled"]   = json::Value::makeBool(p.hookInstalled);
+        out["systemCaptured"]  = json::Value::makeBool(p.systemCaptured);
+        out["systemPtr"]       = json::Value::makeInt(static_cast<int64_t>(p.systemPtr));
+        out["version"]         = json::Value::makeInt(static_cast<int64_t>(p.version));
+        out["versionHex"]      = json::Value::makeString(p.versionHex);
+        out["outputType"]      = json::Value::makeInt(p.outputType);
+        out["outputTypeName"]  = json::Value::makeString(p.outputTypeName);
+        out["sampleRate"]      = json::Value::makeInt(p.sampleRate);
+        out["speakerMode"]     = json::Value::makeInt(p.speakerMode);
+        out["numRawSpeakers"]  = json::Value::makeInt(p.numRawSpeakers);
+        out["dspBufferLen"]    = json::Value::makeInt(static_cast<int64_t>(p.dspBufferLen));
+        out["dspNumBuffers"]   = json::Value::makeInt(p.dspNumBuffers);
+        out["updateCalls"]     = json::Value::makeInt(static_cast<int64_t>(p.updateCalls));
+        out["updateThreadId"]  = json::Value::makeInt(static_cast<int64_t>(p.updateThreadId));
+        out["recording"]       = json::Value::makeBool(p.recording);
+        out["nrtActive"]       = json::Value::makeBool(p.nrtActive);
+        out["nrtMixCalls"]     = json::Value::makeInt(static_cast<int64_t>(p.nrtMixCalls));
+        out["nrtSkippedCalls"] = json::Value::makeInt(static_cast<int64_t>(p.nrtSkippedCalls));
+        out["lastError"]       = json::Value::makeString(p.lastError);
+        return json::dump(out);
+    }
+
+    if (method == proto::kToolStartAudioCapture || method == "start_audio_capture") {
+        if (FmodCapture::instance().isRecording() || AudioCapture::instance().status().recording) {
+            return buildErrorJson("Audio capture is already active");
+        }
+        const std::string outputPath  = params->getString("outputPath");
+        const std::string audioSource = params->getString("audioSource", "auto"); // "auto" | "fmod" | "wasapi"
+        const bool        nrtLockstep = params->getBool("nrtLockstep", false);
+        const double      stepFps     = params->getDouble("stepFps", 60.0);
+
+        bool useFmod = false;
+        if (audioSource == "fmod" || nrtLockstep) {
+            useFmod = true;
+        } else if (audioSource == "auto") {
+            const auto p = FmodCapture::instance().probe();
+            useFmod = p.systemCaptured;
+        }
+
+        if (useFmod) {
+            FmodCaptureConfig fcfg{};
+            fcfg.outputPath  = outputPath;
+            fcfg.nrtLockstep = nrtLockstep;
+            fcfg.stepFps     = stepFps;
+            std::string fmodErr;
+            if (FmodCapture::instance().startCapture(fcfg, fmodErr)) {
+                mLastAudioBackend.store(1, std::memory_order_release);
+                const auto ast = FmodCapture::instance().status();
+                json::Value out = json::Value::makeObject();
+                out["ok"]          = json::Value::makeBool(true);
+                out["recording"]   = json::Value::makeBool(ast.recording);
+                out["captureMode"] = json::Value::makeString(ast.captureMode);
+                out["sampleRate"]  = json::Value::makeInt(ast.sampleRate);
+                out["channels"]    = json::Value::makeInt(ast.channels);
+                out["outputPath"]  = json::Value::makeString(ast.outputPath);
+                return json::dump(out);
+            }
+            if (audioSource == "fmod" || nrtLockstep) {
+                return buildErrorJson(fmodErr);
+            }
+            // In "auto" realtime mode, gracefully fall through to WASAPI process loopback if FMOD failed.
+        }
+
+        AudioCaptureConfig cfg{};
+        cfg.outputPath  = outputPath;
+        cfg.sampleRate  = static_cast<int>(params->getInt("sampleRate", 48000));
+        cfg.channels    = static_cast<int>(params->getInt("channels", 2));
+        cfg.processOnly = params->getBool("processOnly", true);
+        std::string err;
+        if (!AudioCapture::instance().startCapture(cfg, err)) {
+            return buildErrorJson(err);
+        }
+        mLastAudioBackend.store(2, std::memory_order_release);
+        const auto ast = AudioCapture::instance().status();
+        json::Value out = json::Value::makeObject();
+        out["ok"]          = json::Value::makeBool(true);
+        out["recording"]   = json::Value::makeBool(ast.recording);
+        out["captureMode"] = json::Value::makeString(ast.captureMode);
+        out["sampleRate"]  = json::Value::makeInt(ast.sampleRate);
+        out["channels"]    = json::Value::makeInt(ast.channels);
+        out["outputPath"]  = json::Value::makeString(ast.outputPath);
+        return json::dump(out);
+    }
+
+    if (method == proto::kToolStopAudioCapture || method == "stop_audio_capture") {
+        const bool wasapiRec = AudioCapture::instance().status().recording;
+        const bool stopFmod =
+            FmodCapture::instance().isRecording() ||
+            (!wasapiRec && mLastAudioBackend.load(std::memory_order_acquire) == 1);
+        const auto sum = stopFmod
+                             ? FmodCapture::instance().stopCapture()
+                             : AudioCapture::instance().stopCapture();
+        json::Value out = json::Value::makeObject();
+        out["ok"]            = json::Value::makeBool(sum.ok);
+        out["captureMode"]   = json::Value::makeString(sum.captureMode);
+        out["outputPath"]    = json::Value::makeString(sum.outputPath);
+        out["sampleRate"]    = json::Value::makeInt(sum.sampleRate);
+        out["channels"]      = json::Value::makeInt(sum.channels);
+        out["bitsPerSample"] = json::Value::makeInt(sum.bitsPerSample);
+        out["framesWritten"] = json::Value::makeInt(static_cast<int64_t>(sum.framesWritten));
+        out["bytesWritten"]  = json::Value::makeInt(static_cast<int64_t>(sum.bytesWritten));
+        out["durationSec"]   = json::Value::makeNumber(sum.durationSec);
+        out["peakDb"]        = json::Value::makeNumber(sum.peakDb);
+        out["rmsDb"]         = json::Value::makeNumber(sum.rmsDb);
+        if (!sum.ok && !sum.error.empty()) {
+            out["error"] = json::Value::makeString(sum.error);
+        }
+        return json::dump(out);
+    }
+
+    if (method == proto::kToolAudioStatus || method == "audio_status") {
+        const auto wasapiSt = AudioCapture::instance().status();
+        const bool useFmodStatus =
+            FmodCapture::instance().isRecording() ||
+            (!wasapiSt.recording && mLastAudioBackend.load(std::memory_order_acquire) == 1);
+        const auto ast = useFmodStatus
+                             ? FmodCapture::instance().status()
+                             : wasapiSt;
+        json::Value out = json::Value::makeObject();
+        out["ok"]            = json::Value::makeBool(true);
+        out["recording"]     = json::Value::makeBool(ast.recording);
+        out["captureMode"]   = json::Value::makeString(ast.captureMode);
+        out["outputPath"]    = json::Value::makeString(ast.outputPath);
+        out["sampleRate"]    = json::Value::makeInt(ast.sampleRate);
+        out["channels"]      = json::Value::makeInt(ast.channels);
+        out["framesWritten"] = json::Value::makeInt(static_cast<int64_t>(ast.framesWritten));
+        out["bytesWritten"]  = json::Value::makeInt(static_cast<int64_t>(ast.bytesWritten));
+        out["durationSec"]   = json::Value::makeNumber(ast.durationSec);
+        out["peakDb"]        = json::Value::makeNumber(ast.peakDb);
+        out["rmsDb"]         = json::Value::makeNumber(ast.rmsDb);
+        out["lastError"]     = json::Value::makeString(ast.lastError);
         return json::dump(out);
     }
 

@@ -1,4 +1,5 @@
 #include "dxgi_capture.hpp"
+#include "fmod_capture.hpp"
 #include "virtual_clock.hpp"
 
 #include <MinHook.h>
@@ -952,9 +953,8 @@ void DxgiCapture::resolveEffectiveBackendLocked(
 }
 
 void DxgiCapture::removeHooks() {
-    if (mRecording.load(std::memory_order_acquire)) {
-        stopCapture();
-    }
+    // Always tear down any active or failed recording session (threads, FFmpeg, NVENC) before destroying sync primitives.
+    stopCapture();
 
     auto unhook = [](void*& t) {
         if (t) {
@@ -1453,6 +1453,8 @@ void DxgiCapture::onOpenGlSwap(HDC hdc) {
 
     const bool isLockstep = VirtualClock::instance().isFrameStepMode();
     const bool isRec      = mRecording.load(std::memory_order_acquire);
+    const bool wasCappedBefore = isRec && mMaxFramesReached.load(std::memory_order_acquire);
+    bool       frameEmittedThisSwap = false;
 
     // Disable OpenGL VSync while recording in lockstep mode so swaps run unthrottled; restore afterwards.
     if (isRec && mRecBackend == "opengl" && isLockstep) {
@@ -1488,24 +1490,32 @@ void DxgiCapture::onOpenGlSwap(HDC hdc) {
         } else if (!mMaxFramesReached.load(std::memory_order_acquire)) {
             const uint64_t copiesNeeded = computeFramesToEmitLocked(isLockstep);
             if (copiesNeeded > 0) {
+                const uint64_t submittedBefore = mSubmittedBudget;
                 bool handled = false;
                 if (zc) {
-                    if (!mGlZcReady && !mGlZcFailed) {
-                        std::string why;
-                        if (!initGlInteropLocked(why)) {
-                            mGlZcFailed = true;
-                            releaseGlInteropLocked();
-                            fallbackToPipeLocked("OpenGL WGL_NV_DX_interop2 unavailable: " + why);
-                        }
-                    }
-                    if (mZeroCopyActive.load(std::memory_order_acquire) && mGlZcReady) {
-                        captureZeroCopyGlLocked(w, h, copiesNeeded, isLockstep);
+                    if (mNvenc && mNvenc->failed()) {
+                        setLastError("Zero-copy NVENC failed: " + mNvenc->lastError());
+                        mRecording.store(false, std::memory_order_release);
                         handled = true;
+                    } else {
+                        if (!mGlZcReady && !mGlZcFailed) {
+                            std::string why;
+                            if (!initGlInteropLocked(why)) {
+                                mGlZcFailed = true;
+                                releaseGlInteropLocked();
+                                fallbackToPipeLocked("OpenGL WGL_NV_DX_interop2 unavailable: " + why);
+                            }
+                        }
+                        if (mZeroCopyActive.load(std::memory_order_acquire) && mGlZcReady) {
+                            captureZeroCopyGlLocked(w, h, copiesNeeded, isLockstep);
+                            handled = true;
+                        }
                     }
                 }
                 if (!handled && mRecording.load(std::memory_order_acquire)) {
                     captureFrameOpenGlLocked(glCtx, w, h, copiesNeeded, isLockstep);
                 }
+                frameEmittedThisSwap = (mSubmittedBudget > submittedBefore);
                 if (mMaxFrames > 0 && mSubmittedBudget >= mMaxFrames) {
                     if (!mZeroCopyActive.load(std::memory_order_acquire) && glCtx == mGlContext) {
                         drainGlPboLocked(isLockstep);
@@ -1522,6 +1532,9 @@ void DxgiCapture::onOpenGlSwap(HDC hdc) {
         (!isRec || mRecBackend == "opengl") &&
         (mPreferredBackend == "opengl" || mLastActiveBackend == "opengl")) {
         VirtualClock::instance().advanceStep(1);
+        if (isRec && !wasCappedBefore && frameEmittedThisSwap) {
+            FmodCapture::instance().onVideoFrameStepped(mRecFps > 0 ? static_cast<double>(mRecFps) : 60.0);
+        }
         mSteppedFrames.fetch_add(1, std::memory_order_acq_rel);
         SetEvent(mStepDoneEvent);
     }
@@ -1636,6 +1649,10 @@ bool DxgiCapture::ensureStagingRingLocked(ID3D11Device* dev, const D3D11_TEXTURE
 
 void DxgiCapture::inspectSwapChainLocked(IDXGISwapChain* sc) {
     if (!sc) return;
+    DXGI_SWAP_CHAIN_DESC scDesc{};
+    if (SUCCEEDED(sc->GetDesc(&scDesc)) && scDesc.OutputWindow && IsWindow(scDesc.OutputWindow)) {
+        mObservedHwnd = scDesc.OutputWindow;
+    }
     ID3D11Device* d3d11Dev = nullptr;
     if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&d3d11Dev))) && d3d11Dev) {
         ID3D11Texture2D* bb = nullptr;
@@ -2302,6 +2319,8 @@ void DxgiCapture::onPresent(IDXGISwapChain* sc) {
 
     const bool isLockstep = VirtualClock::instance().isFrameStepMode();
     const bool isRec      = mRecording.load(std::memory_order_acquire);
+    const bool wasCappedBefore = isRec && mMaxFramesReached.load(std::memory_order_acquire);
+    bool       frameEmittedThisSwap = false;
 
     if (isRec && mRecBackend == "d3d11") {
         ScopedCapturePause pauseGuard;
@@ -2318,25 +2337,32 @@ void DxgiCapture::onPresent(IDXGISwapChain* sc) {
                 if (ctx && flush) {
                     if (!zc) drainStagingLocked(ctx, isLockstep);
                 } else if (ctx) {
-                    ID3D11Texture2D* bb = nullptr;
-                    if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) && bb) {
-                        D3D11_TEXTURE2D_DESC desc{};
-                        bb->GetDesc(&desc);
-                        mD3dWidth  = static_cast<int>(desc.Width);
-                        mD3dHeight = static_cast<int>(desc.Height);
-                        mD3dFormat = desc.Format;
-                        if (zc) {
-                            captureZeroCopyD3d11Locked(ctx, bb, desc, copiesNeeded, isLockstep);
-                        } else {
-                            captureFrameD3D11Locked(dev, ctx, bb, desc, copiesNeeded, isLockstep);
-                        }
-                        bb->Release();
-                        if (mMaxFrames > 0 && mSubmittedBudget >= mMaxFrames) {
-                            if (!zc) drainStagingLocked(ctx, isLockstep);
-                            mMaxFramesReached.store(true, std::memory_order_release);
-                        }
+                    if (zc && mNvenc && mNvenc->failed()) {
+                        setLastError("Zero-copy NVENC failed: " + mNvenc->lastError());
+                        mRecording.store(false, std::memory_order_release);
                     } else {
-                        mFramesDropped.fetch_add(copiesNeeded, std::memory_order_relaxed);
+                        ID3D11Texture2D* bb = nullptr;
+                        if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) && bb) {
+                            D3D11_TEXTURE2D_DESC desc{};
+                            bb->GetDesc(&desc);
+                            mD3dWidth  = static_cast<int>(desc.Width);
+                            mD3dHeight = static_cast<int>(desc.Height);
+                            mD3dFormat = desc.Format;
+                            const uint64_t submittedBefore = mSubmittedBudget;
+                            if (zc) {
+                                captureZeroCopyD3d11Locked(ctx, bb, desc, copiesNeeded, isLockstep);
+                            } else {
+                                captureFrameD3D11Locked(dev, ctx, bb, desc, copiesNeeded, isLockstep);
+                            }
+                            frameEmittedThisSwap = (mSubmittedBudget > submittedBefore);
+                            bb->Release();
+                            if (mMaxFrames > 0 && mSubmittedBudget >= mMaxFrames) {
+                                if (!zc) drainStagingLocked(ctx, isLockstep);
+                                mMaxFramesReached.store(true, std::memory_order_release);
+                            }
+                        } else {
+                            mFramesDropped.fetch_add(copiesNeeded, std::memory_order_relaxed);
+                        }
                     }
                 }
                 if (ctx) ctx->Release();
@@ -2359,26 +2385,33 @@ void DxgiCapture::onPresent(IDXGISwapChain* sc) {
             mFlushRequested.store(false, std::memory_order_release);
             SetEvent(mFlushDoneEvent);
         } else if (copiesNeeded > 0) {
-            ID3D12Device* dev = nullptr;
-            if (SUCCEEDED(sc->GetDevice(kIID_ID3D12Device, reinterpret_cast<void**>(&dev))) && dev) {
-                ID3D12CommandQueue* queue = findDirectCommandQueueForDevice(dev);
-                if (queue) {
-                    if (zc) {
-                        captureZeroCopyD3d12Locked(sc, queue, copiesNeeded, isLockstep);
+            if (zc && mNvenc && mNvenc->failed()) {
+                setLastError("Zero-copy NVENC failed: " + mNvenc->lastError());
+                mRecording.store(false, std::memory_order_release);
+            } else {
+                ID3D12Device* dev = nullptr;
+                if (SUCCEEDED(sc->GetDevice(kIID_ID3D12Device, reinterpret_cast<void**>(&dev))) && dev) {
+                    ID3D12CommandQueue* queue = findDirectCommandQueueForDevice(dev);
+                    if (queue) {
+                        const uint64_t submittedBefore = mSubmittedBudget;
+                        if (zc) {
+                            captureZeroCopyD3d12Locked(sc, queue, copiesNeeded, isLockstep);
+                        } else {
+                            captureFrameD3D12Locked(sc, dev, queue, copiesNeeded, isLockstep);
+                        }
+                        frameEmittedThisSwap = (mSubmittedBudget > submittedBefore);
+                        if (mMaxFrames > 0 && mSubmittedBudget >= mMaxFrames) {
+                            if (!zc) drainD3d12ReadbackLocked();
+                            mMaxFramesReached.store(true, std::memory_order_release);
+                        }
                     } else {
-                        captureFrameD3D12Locked(sc, dev, queue, copiesNeeded, isLockstep);
+                        mFramesDropped.fetch_add(copiesNeeded, std::memory_order_relaxed);
+                        setLastError("D3D12 direct command queue not yet captured via ExecuteCommandLists");
                     }
-                    if (mMaxFrames > 0 && mSubmittedBudget >= mMaxFrames) {
-                        if (!zc) drainD3d12ReadbackLocked();
-                        mMaxFramesReached.store(true, std::memory_order_release);
-                    }
+                    dev->Release();
                 } else {
                     mFramesDropped.fetch_add(copiesNeeded, std::memory_order_relaxed);
-                    setLastError("D3D12 direct command queue not yet captured via ExecuteCommandLists");
                 }
-                dev->Release();
-            } else {
-                mFramesDropped.fetch_add(copiesNeeded, std::memory_order_relaxed);
             }
         }
     }
@@ -2393,6 +2426,9 @@ void DxgiCapture::onPresent(IDXGISwapChain* sc) {
                             (mPreferredBackend == "d3d11" || mLastActiveBackend == "d3d11");
     if (isLockstep && (dx12Active || dx11Active)) {
         VirtualClock::instance().advanceStep(1);
+        if (isRec && !wasCappedBefore && frameEmittedThisSwap) {
+            FmodCapture::instance().onVideoFrameStepped(mRecFps > 0 ? static_cast<double>(mRecFps) : 60.0);
+        }
         mSteppedFrames.fetch_add(1, std::memory_order_acq_rel);
         SetEvent(mStepDoneEvent);
     }
@@ -2837,7 +2873,9 @@ void DxgiCapture::releaseZeroCopyProducerLocked() {
         if (mZcD3d12Alloc[i]) { mZcD3d12Alloc[i]->Release(); mZcD3d12Alloc[i] = nullptr; }
         if (mZcD3d12Tex[i])   { mZcD3d12Tex[i]->Release();   mZcD3d12Tex[i]   = nullptr; }
         if (mZcD3d11Tex[i])   { mZcD3d11Tex[i]->Release();   mZcD3d11Tex[i]   = nullptr; }
+        mZcD3d12SlotFence[i] = 0;
     }
+    if (mZcD3d12FenceEvent) { CloseHandle(mZcD3d12FenceEvent); mZcD3d12FenceEvent = nullptr; }
     if (mZcD3d12Fence)   { mZcD3d12Fence->Release();   mZcD3d12Fence   = nullptr; }
     if (mZcD3d12Dev)     { mZcD3d12Dev->Release();     mZcD3d12Dev     = nullptr; }
     if (mZcD3d11Resolve) { mZcD3d11Resolve->Release(); mZcD3d11Resolve = nullptr; }
@@ -2981,6 +3019,10 @@ bool DxgiCapture::fallbackToPipeLocked(const std::string& reason) {
         ok  = false;
     }
     if (!ok) {
+        stopD3d12ReadbackThread();
+        stopEncoderThread();
+        mFfmpeg.stop(2000);
+        freeCpuRing();
         setLastError("Zero-copy -> pipe fallback failed: " + err);
         mRecording.store(false, std::memory_order_release);
         return false;
@@ -3032,7 +3074,25 @@ void DxgiCapture::captureZeroCopyD3d12Locked(
         return;
     }
 
-    // Slot free => encoder finished it => GPU completed this slot's previous copy => allocator reusable.
+    // Verify the D3D12 GPU has truly completed this slot's previous command allocator before Reset()
+    // (protects against DEVICE_REMOVED when NvencEncoder fails or cancels a slot without waiting on mFence).
+    const uint64_t prevSlotFv = mZcD3d12SlotFence[slot];
+    if (prevSlotFv > 0 && mZcD3d12Fence->GetCompletedValue() < prevSlotFv) {
+        if (!mZcD3d12FenceEvent) {
+            mZcD3d12FenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        }
+        if (mZcD3d12FenceEvent && SUCCEEDED(mZcD3d12Fence->SetEventOnCompletion(prevSlotFv, mZcD3d12FenceEvent))) {
+            WaitForSingleObject(mZcD3d12FenceEvent, 2000);
+        }
+        if (mZcD3d12Fence->GetCompletedValue() < prevSlotFv) {
+            bb->Release();
+            mNvenc->cancelSlot(slot);
+            mFramesDropped.fetch_add(copies, std::memory_order_relaxed);
+            setLastError("D3D12 zero-copy slot fence timed out before allocator reset");
+            return;
+        }
+    }
+
     ID3D12CommandAllocator*    alloc = mZcD3d12Alloc[slot];
     ID3D12GraphicsCommandList* cmd   = mZcD3d12Cmd[slot];
     if (FAILED(alloc->Reset()) || FAILED(cmd->Reset(alloc, nullptr))) {
@@ -3077,11 +3137,13 @@ void DxgiCapture::captureZeroCopyD3d12Locked(
     gOrigExecuteCommandLists(queue, 1, lists);
     const uint64_t fv = ++mZcFenceValue;
     if (FAILED(queue->Signal(mZcD3d12Fence, fv))) {
+        mZcD3d12SlotFence[slot] = fv;
         mNvenc->cancelSlot(slot);
         mFramesDropped.fetch_add(copies, std::memory_order_relaxed);
         setLastError("D3D12 zero-copy shared fence Signal failed");
         return;
     }
+    mZcD3d12SlotFence[slot] = fv;
     mNvenc->submitSlot(slot, fv, copies);
     noteSubmittedLocked(copies);
 }
@@ -3450,6 +3512,12 @@ bool DxgiCapture::startCapture(const StartCaptureRequest& req, std::string& outE
         return false;
     }
 
+    // Reap any leftover worker/encoder resources from a previous FFmpeg/NVENC runtime error before starting anew.
+    if (mEncoderThread != nullptr || mD3d12WorkerThread != nullptr || mFfmpeg.isRunning() ||
+        mZeroCopyActive.load(std::memory_order_acquire) || mNvenc != nullptr) {
+        stopCapture();
+    }
+
     if (!req.captureBackend.empty()) {
         bool valid = false;
         std::string norm = normalizePreferredBackend(req.captureBackend, valid);
@@ -3641,13 +3709,14 @@ StopCaptureResult DxgiCapture::stopCapture() {
     ScopedCs ctrlLock(&mControlCs);
     StopCaptureResult res{};
 
-    // Zero-copy NVENC branch
+    // Zero-copy NVENC branch (re-check inside mRenderCs in case fallbackToPipeLocked() raced before we locked)
+    bool useZeroCopyTeardown = false;
     if (mZeroCopyActive.load(std::memory_order_acquire)) {
-        // OpenGL interop objects must be unregistered on the GL thread before the encoder device goes away.
         bool glPending = false;
         {
             ScopedCs lock(&mRenderCs);
-            glPending = mGlZcReady;
+            useZeroCopyTeardown = mZeroCopyActive.load(std::memory_order_acquire) || (mNvenc != nullptr);
+            glPending = useZeroCopyTeardown && mGlZcReady;
         }
         if (glPending && mRecording.load(std::memory_order_acquire) && mFlushDoneEvent) {
             ResetEvent(mFlushDoneEvent);
@@ -3657,68 +3726,74 @@ StopCaptureResult DxgiCapture::stopCapture() {
             mFlushRequested.store(false, std::memory_order_release);
         }
 
-        mRecording.store(false, std::memory_order_release);
-        bool leakDevice = false;
-        NvencEncoder* enc = nullptr;
-        {
-            ScopedCs lock(&mRenderCs); // no submit is in progress once we own the render lock
-            leakDevice = mGlZcReady;   // interop could not be unregistered (renderer stopped swapping)
-            enc        = mNvenc.get();
-        }
-
-        FfmpegStopResult ffRes{};
-        uint64_t encDropped = 0;
-        double   encMs      = 0.0;
-        if (enc) {
-            ffRes      = enc->finish(15000, true);
-            encDropped = enc->framesDropped();
-            encMs      = enc->avgEncodeMs();
-        }
-
-        CaptureTelemetry tm{};
-        std::unique_ptr<NvencEncoder> owned;
-        {
-            ScopedCs lock(&mRenderCs);
-            if (leakDevice) {
-                // GL interop objects are still registered (renderer stopped swapping): intentionally leak the
-                // interop producer device + textures rather than releasing them under a live WGL registration.
-                mZcD3d11Dev    = nullptr;
-                mZcD3d11Fence  = nullptr;
-                for (int i = 0; i < kZcSlots; ++i) {
-                    mZcD3d11Tex[i] = nullptr;
-                    mGlZcStage[i]  = nullptr;
+        if (useZeroCopyTeardown) {
+            bool leakDevice = false;
+            NvencEncoder* enc = nullptr;
+            {
+                ScopedCs lock(&mRenderCs);
+                // Re-verify: if fallbackToPipeLocked() ran during the flush wait, fall through to pipe teardown!
+                if (!mZeroCopyActive.load(std::memory_order_acquire) && mNvenc == nullptr) {
+                    useZeroCopyTeardown = false;
+                } else {
+                    mRecording.store(false, std::memory_order_release);
+                    leakDevice = mGlZcReady;
+                    enc        = mNvenc.get();
                 }
-                mGlZcDevice = nullptr;
-                mGlZcReady  = false;
             }
-            releaseZeroCopyProducerLocked();
-            mZcFinalEncodeMs      = encMs;
-            mZcFinalFramesWritten = ffRes.framesWritten;
-            mZcFinalDropped       = encDropped;
-            owned                 = std::move(mNvenc);
-            mZeroCopyActive.store(false, std::memory_order_release);
-            tm = telemetrySnapshot();
-        }
-        owned.reset();
+            if (useZeroCopyTeardown) {
+                FfmpegStopResult ffRes{};
+                uint64_t encDropped = 0;
+                double   encMs      = 0.0;
+                if (enc) {
+                    ffRes      = enc->finish(15000, true);
+                    encDropped = enc->framesDropped();
+                    encMs      = enc->avgEncodeMs();
+                }
 
-        res.ok               = ffRes.ok;
-        res.outputPath       = ffRes.outputPath.empty() ? mRecOutputPath : ffRes.outputPath;
-        res.codecUsed        = ffRes.codecUsed;
-        res.framesWritten    = ffRes.framesWritten;
-        res.framesCaptured   = mFramesCaptured.load(std::memory_order_acquire);
-        res.framesDropped    = mFramesDropped.load(std::memory_order_acquire) + encDropped;
-        res.watchdogTriggers = VirtualClock::instance().snapshot().watchdogTriggers;
-        res.maxFramesReached = mMaxFramesReached.load(std::memory_order_acquire);
-        res.durationSec      = mRecFps > 0 ? static_cast<double>(ffRes.framesWritten) / static_cast<double>(mRecFps) : 0.0;
-        res.bytes            = ffRes.bytes;
-        res.error            = ffRes.error;
-        res.activePipeline   = "nvenc_zerocopy";
-        res.fastStop         = mRecFastStop;
-        res.telemetry        = tm;
-        if (!res.ok && !res.error.empty()) {
-            setLastError(res.error);
+                CaptureTelemetry tm{};
+                std::unique_ptr<NvencEncoder> owned;
+                {
+                    ScopedCs lock(&mRenderCs);
+                    if (leakDevice) {
+                        mZcD3d11Dev    = nullptr;
+                        mZcD3d11Fence  = nullptr;
+                        for (int i = 0; i < kZcSlots; ++i) {
+                            mZcD3d11Tex[i] = nullptr;
+                            mGlZcStage[i]  = nullptr;
+                        }
+                        mGlZcDevice = nullptr;
+                        mGlZcReady  = false;
+                    }
+                    releaseZeroCopyProducerLocked();
+                    mZcFinalEncodeMs      = encMs;
+                    mZcFinalFramesWritten = ffRes.framesWritten;
+                    mZcFinalDropped       = encDropped;
+                    owned                 = std::move(mNvenc);
+                    mZeroCopyActive.store(false, std::memory_order_release);
+                    tm = telemetrySnapshot();
+                }
+                owned.reset();
+
+                res.ok               = ffRes.ok;
+                res.outputPath       = ffRes.outputPath.empty() ? mRecOutputPath : ffRes.outputPath;
+                res.codecUsed        = ffRes.codecUsed;
+                res.framesWritten    = ffRes.framesWritten;
+                res.framesCaptured   = mFramesCaptured.load(std::memory_order_acquire);
+                res.framesDropped    = mFramesDropped.load(std::memory_order_acquire) + encDropped;
+                res.watchdogTriggers = VirtualClock::instance().snapshot().watchdogTriggers;
+                res.maxFramesReached = mMaxFramesReached.load(std::memory_order_acquire);
+                res.durationSec      = mRecFps > 0 ? static_cast<double>(ffRes.framesWritten) / static_cast<double>(mRecFps) : 0.0;
+                res.bytes            = ffRes.bytes;
+                res.error            = ffRes.error;
+                res.activePipeline   = "nvenc_zerocopy";
+                res.fastStop         = mRecFastStop;
+                res.telemetry        = tm;
+                if (!res.ok && !res.error.empty()) {
+                    setLastError(res.error);
+                }
+                return res;
+            }
         }
-        return res;
     }
 
     // For OpenGL/D3D11 (render-thread readback), ask the render thread to emit in-flight readbacks on its next swap.
@@ -3855,6 +3930,245 @@ bool DxgiCapture::setCaptureBackend(
     return true;
 }
 
+namespace {
+
+struct WindowSearchState {
+    DWORD   pid      = 0;
+    HWND    bestHwnd = nullptr;
+    int64_t bestArea = -1;
+};
+
+BOOL CALLBACK enumProcessWindowProc(HWND hwnd, LPARAM lParam) {
+    auto* st = reinterpret_cast<WindowSearchState*>(lParam);
+    if (!st || !IsWindowVisible(hwnd)) return TRUE;
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(hwnd, &wpid);
+    if (wpid != st->pid) return TRUE;
+    if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+    RECT rc{};
+    if (!GetClientRect(hwnd, &rc)) return TRUE;
+    const int64_t w = static_cast<int64_t>(rc.right - rc.left);
+    const int64_t h = static_cast<int64_t>(rc.bottom - rc.top);
+    if (w < 160 || h < 90) return TRUE;
+    const int64_t area = w * h;
+    if (area > st->bestArea) {
+        st->bestArea = area;
+        st->bestHwnd = hwnd;
+    }
+    return TRUE;
+}
+
+HWND findCurrentProcessGameWindow(HWND cachedHwnd) {
+    if (cachedHwnd && IsWindow(cachedHwnd)) {
+        return cachedHwnd;
+    }
+    WindowSearchState st{};
+    st.pid = GetCurrentProcessId();
+    EnumWindows(&enumProcessWindowProc, reinterpret_cast<LPARAM>(&st));
+    return st.bestHwnd;
+}
+
+bool isWindowResponsive(HWND hwnd, UINT timeoutMs) {
+    DWORD_PTR res = 0;
+    return SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, timeoutMs, &res) != 0;
+}
+
+std::string base64EncodeBytes(const uint8_t* data, size_t len) {
+    static constexpr char kB64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 2 < len) {
+        const uint32_t n = (static_cast<uint32_t>(data[i]) << 16) |
+                           (static_cast<uint32_t>(data[i + 1]) << 8) |
+                           static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kB64[(n >> 18) & 63]);
+        out.push_back(kB64[(n >> 12) & 63]);
+        out.push_back(kB64[(n >> 6) & 63]);
+        out.push_back(kB64[n & 63]);
+        i += 3;
+    }
+    if (i < len) {
+        uint32_t n = static_cast<uint32_t>(data[i]) << 16;
+        out.push_back(kB64[(n >> 18) & 63]);
+        if (i + 1 < len) {
+            n |= static_cast<uint32_t>(data[i + 1]) << 8;
+            out.push_back(kB64[(n >> 12) & 63]);
+            out.push_back(kB64[(n >> 6) & 63]);
+            out.push_back('=');
+        } else {
+            out.push_back(kB64[(n >> 12) & 63]);
+            out.push_back('=');
+            out.push_back('=');
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+bool DxgiCapture::focusGameWindow(std::string& outError) {
+    HWND cachedHwnd = nullptr;
+    if (mCsInitialized) {
+        ScopedCs lock(&mRenderCs);
+        cachedHwnd = mObservedHwnd;
+    }
+    HWND hwnd = findCurrentProcessGameWindow(cachedHwnd);
+    if (!hwnd || !IsWindow(hwnd)) {
+        outError = "Game window not found";
+        return false;
+    }
+    if (IsIconic(hwnd)) {
+        ShowWindowAsync(hwnd, SW_RESTORE);
+    }
+    if (!isWindowResponsive(hwnd, 400)) {
+        outError = "Game window UI thread is unresponsive";
+        return false;
+    }
+    HWND fg = GetForegroundWindow();
+    const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const DWORD targetTid = GetWindowThreadProcessId(hwnd, nullptr);
+    const DWORD curTid = GetCurrentThreadId();
+    bool attachedFg = false;
+    bool attachedTarget = false;
+    if (fgTid != 0 && fgTid != curTid) {
+        attachedFg = (AttachThreadInput(curTid, fgTid, TRUE) != FALSE);
+    }
+    if (targetTid != 0 && targetTid != curTid && targetTid != fgTid) {
+        attachedTarget = (AttachThreadInput(curTid, targetTid, TRUE) != FALSE);
+    }
+    BringWindowToTop(hwnd);
+    const BOOL fgOk = SetForegroundWindow(hwnd);
+    if (attachedTarget) AttachThreadInput(curTid, targetTid, FALSE);
+    if (attachedFg) AttachThreadInput(curTid, fgTid, FALSE);
+    if (!fgOk && GetForegroundWindow() != hwnd) {
+        outError = "SetForegroundWindow denied by OS focus policy";
+        return false;
+    }
+    return true;
+}
+
+bool DxgiCapture::grabThumbnail(
+    int maxWidth,
+    int maxHeight,
+    std::string& outDataUrl,
+    int& outW,
+    int& outH,
+    std::string& outError
+) {
+    HWND cachedHwnd = nullptr;
+    if (mCsInitialized) {
+        ScopedCs lock(&mRenderCs);
+        cachedHwnd = mObservedHwnd;
+    }
+    HWND hwnd = findCurrentProcessGameWindow(cachedHwnd);
+    if (!hwnd || !IsWindow(hwnd)) {
+        outError = "Game window not found";
+        return false;
+    }
+    if (IsIconic(hwnd)) {
+        outError = "Game window is minimized";
+        return false;
+    }
+    if (!isWindowResponsive(hwnd, 500)) {
+        outError = "Game window UI thread is busy/unresponsive";
+        return false;
+    }
+
+    RECT rc{};
+    if (!GetClientRect(hwnd, &rc)) {
+        outError = "GetClientRect failed";
+        return false;
+    }
+    const int srcW = rc.right - rc.left;
+    const int srcH = rc.bottom - rc.top;
+    if (srcW < 16 || srcH < 16) {
+        outError = "Game window client area is too small";
+        return false;
+    }
+
+    // Cap at 320x180 so 24-bpp BMP Base64 Data URL stays <= ~231 KB (well below store's 450 KB limit).
+    const int capMaxW = std::clamp(maxWidth > 0 ? maxWidth : 240, 64, 320);
+    const int capMaxH = std::clamp(maxHeight > 0 ? maxHeight : 135, 36, 180);
+    const double scale = std::min(static_cast<double>(capMaxW) / srcW, static_cast<double>(capMaxH) / srcH);
+    const int dstW = std::max(16, static_cast<int>(std::lround(srcW * scale)));
+    const int dstH = std::max(16, static_cast<int>(std::lround(srcH * scale)));
+
+    HDC wndDc = GetDC(hwnd);
+    if (!wndDc) {
+        outError = "GetDC failed";
+        return false;
+    }
+    HDC srcDc = CreateCompatibleDC(wndDc);
+    HBITMAP srcBmp = CreateCompatibleBitmap(wndDc, srcW, srcH);
+    if (!srcDc || !srcBmp) {
+        if (srcBmp) DeleteObject(srcBmp);
+        if (srcDc) DeleteDC(srcDc);
+        ReleaseDC(hwnd, wndDc);
+        outError = "Failed to allocate capture bitmap";
+        return false;
+    }
+    HGDIOBJ oldSrc = SelectObject(srcDc, srcBmp);
+    // PW_RENDERFULLCONTENT (0x2) + PW_CLIENTONLY (0x1) captures D3D12/D3D11/OpenGL DWM surface cleanly.
+    BOOL captured = PrintWindow(hwnd, srcDc, 0x00000003u);
+    if (!captured) {
+        captured = BitBlt(srcDc, 0, 0, srcW, srcH, wndDc, 0, 0, SRCCOPY);
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = dstW;
+    bmi.bmiHeader.biHeight      = dstH; // standard bottom-up BMP
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 24;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* dibBits = nullptr;
+    HDC dstDc = CreateCompatibleDC(wndDc);
+    HBITMAP dstBmp = dstDc ? CreateDIBSection(dstDc, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0) : nullptr;
+    bool ok = false;
+    if (captured && dstDc && dstBmp && dibBits) {
+        HGDIOBJ oldDst = SelectObject(dstDc, dstBmp);
+        SetStretchBltMode(dstDc, HALFTONE);
+        SetBrushOrgEx(dstDc, 0, 0, nullptr);
+        if (StretchBlt(dstDc, 0, 0, dstW, dstH, srcDc, 0, 0, srcW, srcH, SRCCOPY)) {
+            GdiFlush();
+            const uint32_t rowStride = static_cast<uint32_t>(((dstW * 3) + 3) & ~3);
+            const uint32_t imgBytes  = rowStride * static_cast<uint32_t>(dstH);
+            const uint32_t fileBytes = 14u + sizeof(BITMAPINFOHEADER) + imgBytes;
+            std::vector<uint8_t> bmpFile(fileBytes, 0);
+            bmpFile[0] = 'B';
+            bmpFile[1] = 'M';
+            std::memcpy(&bmpFile[2], &fileBytes, 4);
+            const uint32_t pixOff = 14u + sizeof(BITMAPINFOHEADER);
+            std::memcpy(&bmpFile[10], &pixOff, 4);
+            bmi.bmiHeader.biSizeImage = imgBytes;
+            std::memcpy(&bmpFile[14], &bmi.bmiHeader, sizeof(BITMAPINFOHEADER));
+            std::memcpy(&bmpFile[pixOff], dibBits, imgBytes);
+            outDataUrl = "data:image/bmp;base64," + base64EncodeBytes(bmpFile.data(), bmpFile.size());
+            outW = dstW;
+            outH = dstH;
+            ok = true;
+        } else {
+            outError = "StretchBlt failed";
+        }
+        SelectObject(dstDc, oldDst);
+    } else if (!captured) {
+        outError = "PrintWindow/BitBlt failed";
+    } else {
+        outError = "CreateDIBSection failed";
+    }
+
+    if (dstBmp) DeleteObject(dstBmp);
+    if (dstDc) DeleteDC(dstDc);
+    SelectObject(srcDc, oldSrc);
+    DeleteObject(srcBmp);
+    DeleteDC(srcDc);
+    ReleaseDC(hwnd, wndDc);
+    return ok;
+}
+
 CaptureStatus DxgiCapture::status() const {
     const_cast<DxgiCapture*>(this)->ensureLazyBackendHooks();
     VirtualClock::instance().ensureWinmmHook();
@@ -3863,6 +4177,8 @@ CaptureStatus DxgiCapture::status() const {
     st.pid            = GetCurrentProcessId();
     st.hooksInstalled = mHooksInstalled;
 
+    double recStartRealSec = 0.0;
+    int    recFps          = 60;
     if (mCsInitialized) {
         ScopedCs lock(&mRenderCs);
         DXGI_FORMAT effFmt = DXGI_FORMAT_UNKNOWN;
@@ -3879,7 +4195,11 @@ CaptureStatus DxgiCapture::status() const {
         st.activePipeline   = mActivePipeline;
         st.fallbackReason   = mFallbackReason;
         st.fastStop         = mRecFastStop;
+        st.zeroDrop         = mRecZeroDrop;
+        st.letterboxAspect  = mRecLetterbox;
         st.telemetry        = telemetrySnapshot();
+        recStartRealSec     = mRecStartRealSec;
+        recFps              = mRecFps;
         if (mActivePipeline == "nvenc_zerocopy") {
             st.framesWritten = mNvenc ? mNvenc->framesWritten() : mZcFinalFramesWritten;
             st.framesDropped = mNvenc ? mNvenc->framesDropped() : mZcFinalDropped;
@@ -3890,19 +4210,29 @@ CaptureStatus DxgiCapture::status() const {
         }
     }
 
-    if (mZeroCopyProbe < 0) {
-        mZeroCopyProbe = NvencEncoder::probeAvailable(mZeroCopyProbeReason) ? 1 : 0;
+    int zcProbe = -1;
+    AcquireSRWLockShared(&mMetaLock);
+    zcProbe = mZeroCopyProbe;
+    ReleaseSRWLockShared(&mMetaLock);
+    if (zcProbe < 0) {
+        std::string probeReason;
+        const int probed = NvencEncoder::probeAvailable(probeReason) ? 1 : 0;
+        AcquireSRWLockExclusive(&mMetaLock);
+        if (mZeroCopyProbe < 0) {
+            mZeroCopyProbe       = probed;
+            mZeroCopyProbeReason = std::move(probeReason);
+        }
+        zcProbe = mZeroCopyProbe;
+        ReleaseSRWLockExclusive(&mMetaLock);
     }
-    st.zeroCopyAvailable = (mZeroCopyProbe == 1);
+    st.zeroCopyAvailable = (zcProbe == 1);
 
     st.recording        = mRecording.load(std::memory_order_acquire);
     st.framesCaptured   = mFramesCaptured.load(std::memory_order_acquire);
     st.framesDropped   += mFramesDropped.load(std::memory_order_acquire);
     st.steppedFrames    = mSteppedFrames.load(std::memory_order_acquire);
     st.maxFramesReached = mMaxFramesReached.load(std::memory_order_acquire);
-    st.zeroDrop         = mRecZeroDrop;
     st.queueSlots       = mCpuRingSlots.load(std::memory_order_acquire);
-    st.letterboxAspect  = mRecLetterbox;
 
     const auto clk      = VirtualClock::instance().snapshot();
     st.timeScale        = clk.timeScale;
@@ -3911,9 +4241,9 @@ CaptureStatus DxgiCapture::status() const {
     st.watchdogTriggers = clk.watchdogTriggers;
 
     if (st.recording) {
-        st.elapsedSec = std::max(0.0, VirtualClock::instance().realTimeSec() - mRecStartRealSec);
-    } else if (mRecFps > 0 && st.framesWritten > 0) {
-        st.elapsedSec = static_cast<double>(st.framesWritten) / static_cast<double>(mRecFps);
+        st.elapsedSec = std::max(0.0, VirtualClock::instance().realTimeSec() - recStartRealSec);
+    } else if (recFps > 0 && st.framesWritten > 0) {
+        st.elapsedSec = static_cast<double>(st.framesWritten) / static_cast<double>(recFps);
     }
 
     AcquireSRWLockShared(&mMetaLock);

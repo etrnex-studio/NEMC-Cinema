@@ -712,9 +712,7 @@ void NvencEncoder::workerLoop() {
 
         if (have) {
             if (!failed()) {
-                if (!processItem(item.slot, item.fenceValue, item.copies)) {
-                    mFramesDropped.fetch_add(item.copies, std::memory_order_relaxed);
-                }
+                processItem(item.slot, item.fenceValue, item.copies);
             } else {
                 mFramesDropped.fetch_add(item.copies, std::memory_order_relaxed);
             }
@@ -745,13 +743,14 @@ bool NvencEncoder::processItem(int slot, uint64_t fenceValue, uint64_t copies) {
     HRESULT hr = mVideoCtx->VideoProcessorBlt(mVp, mNv12View, mFrameIdx, 1, &stream);
     if (FAILED(hr)) {
         setError("VideoProcessorBlt failed (hr=" + hrHex(hr) + ")");
+        mFramesDropped.fetch_add(copies, std::memory_order_relaxed);
         return false;
     }
     mCtx->Flush();
 
     for (uint64_t c = 0; c < copies; ++c) {
         if (!encodeOne(mFrameIdx == 0)) {
-            mFramesDropped.fetch_add(copies - c - 1, std::memory_order_relaxed);
+            mFramesDropped.fetch_add(copies - c, std::memory_order_relaxed);
             return false;
         }
     }

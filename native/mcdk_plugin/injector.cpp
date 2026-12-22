@@ -144,7 +144,9 @@ bool injectDllIntoProcess(uint32_t pid, const std::wstring& dllPath, std::string
     }
 
     CloseHandle(hThread);
-    VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+    if (waitRes == WAIT_OBJECT_0) {
+        VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+    }
     CloseHandle(hProcess);
 
     if (waitRes != WAIT_OBJECT_0) {

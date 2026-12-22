@@ -351,17 +351,13 @@ void FfmpegPipe::closeProcessHandles() {
 
 void FfmpegPipe::abortForShutdown() {
     mRunning.store(false, std::memory_order_release);
-    HANDLE stdinToClose = nullptr;
-    HANDLE proc         = nullptr;
-    AcquireSRWLockExclusive(&mHandleLock);
-    stdinToClose = mStdinWrite;
-    mStdinWrite  = nullptr;
-    proc         = mProcess;
-    ReleaseSRWLockExclusive(&mHandleLock);
+    HANDLE proc = nullptr;
+    AcquireSRWLockShared(&mHandleLock);
+    proc = mProcess;
+    ReleaseSRWLockShared(&mHandleLock);
 
-    if (stdinToClose) {
-        CloseHandle(stdinToClose);
-    }
+    // Terminating FFmpeg closes its stdin read end and unblocks any in-flight WriteFile safely
+    // without closing mStdinWrite underneath the encoder thread (stop() closes handles after join).
     if (proc) {
         TerminateProcess(proc, 1);
     }
