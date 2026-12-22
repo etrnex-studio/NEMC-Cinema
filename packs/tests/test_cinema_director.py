@@ -273,7 +273,8 @@ class TestPackManifestsAndPy27Compliance(unittest.TestCase):
         bmain = blank["main"]
         self.assertEqual(bmain["type"], "screen")
         self.assertEqual(bmain["controls"], [])
-        self.assertTrue(bmain["is_showing_menu"])
+        # Keep is_showing_menu=False so Bedrock FMOD never mutes world audio during hideHud recording
+        self.assertFalse(bmain["is_showing_menu"])
         self.assertTrue(bmain["render_game_behind"])
         self.assertFalse(bmain["absorbs_input"])
         self.assertFalse(bmain["should_steal_mouse"])
@@ -1424,6 +1425,308 @@ class TestServerCuesAndBridgeApi(unittest.TestCase):
         finally:
             director_client._INSTANCE = orig_client
             director_server._INSTANCE = orig_server
+
+
+class TestV030Features(unittest.TestCase):
+
+    def test_28_penner_easings_aliases_and_fallback(self):
+        self.assertEqual(len(protocol.SIMPLE_EASINGS), 28)
+        for name in protocol.SIMPLE_EASINGS:
+            self.assertEqual(protocol.parse_easing(name), name)
+            self.assertAlmostEqual(spline.evaluate_easing(name, 0.0), 0.0, places=6)
+            self.assertAlmostEqual(spline.evaluate_easing(name, 1.0), 1.0, places=6)
+            mid = spline.evaluate_easing(name, 0.5)
+            self.assertFalse(math.isnan(mid))
+        # Aliases & graceful unknown fallback (must NOT raise on unknown curve!)
+        self.assertEqual(protocol.parse_easing("easeOutCubic"), "easeOutCubic")
+        self.assertEqual(protocol.parse_easing("ease-out"), "easeOutCubic")
+        self.assertEqual(protocol.parse_easing("hold"), "step")
+        self.assertEqual(protocol.parse_easing("unknownCurve_xyz_123"), "smoothstep")
+        with self.assertRaises(ValueError):
+            protocol.parse_easing("unknownCurve_xyz_123", strict=True)
+
+    def test_constant_speed_arc_length_uniformity(self):
+        shot = {
+            "id": "const_spd",
+            "interpolation": "catmull_rom",
+            "constantSpeed": True,
+            "keyframes": [
+                {"t": 0.0, "pos": [0.0, 70.0, 0.0], "rot": [0.0, 0.0, 0.0], "fov": 70.0, "easing": "linear"},
+                {"t": 2.0, "pos": [1.0, 70.0, 0.0], "rot": [0.0, 0.0, 0.0], "fov": 70.0, "easing": "linear"},
+                {"t": 4.0, "pos": [21.0, 70.0, 18.0], "rot": [0.0, 0.0, 0.0], "fov": 70.0, "easing": "linear"},
+                {"t": 6.0, "pos": [22.0, 70.0, 18.0], "rot": [0.0, 0.0, 0.0], "fov": 70.0, "easing": "linear"},
+            ],
+        }
+        ev = spline.CameraSplineEvaluator(shot)
+        speeds = []
+        dt = 0.1
+        t = 2.2
+        while t <= 3.7:
+            p0 = ev.evaluate(t)["pos"]
+            p1 = ev.evaluate(t + dt)["pos"]
+            speeds.append(spline.dist3(p0, p1) / dt)
+            t += dt
+        self.assertLess(max(speeds) / max(min(speeds), 1e-6), 1.15)
+
+    def test_deferred_anchor_lead_in_and_atomic_preview_shot(self):
+        clock = [100.0]
+        adapter = FakeCameraAdapter()
+        eng = CinemaDirectorEngine(adapter=adapter, clock_fn=lambda: clock[0])
+        shot = {
+            "id": "prev_atomic",
+            "keyframes": [
+                {"t": 0.0, "pos": [0.0, 70.0, 0.0], "rot": [0.0, 0.0, 0.0], "fov": 70.0, "easing": "linear"},
+                {"t": 2.0, "pos": [20.0, 70.0, 0.0], "rot": [0.0, 0.0, 0.0], "fov": 70.0, "easing": "linear"},
+            ],
+        }
+        res = eng.preview_shot(shot, {"startT": 0.0, "leadInSec": 0.25, "deferAnchor": True})
+        self.assertEqual(res["state"], "playing")
+        # Even if wall clock stalls 2.0s before first 2 render ticks (focus/window switch), playhead MUST stay at t=0!
+        clock[0] = 102.0
+        eng.on_render_frame("render_tick")
+        self.assertAlmostEqual(eng.current_t, 0.0, places=5)
+        clock[0] = 102.02
+        eng.on_render_frame("render_tick")  # 2nd pending frame finishes -> starts 0.25s lead-in at 102.02
+        self.assertAlmostEqual(eng.current_t, 0.0, places=5)
+        # During leadInSec (0.20s after pending frames), playhead still holds at t=0
+        clock[0] = 102.22
+        eng.on_render_frame("render_tick")
+        self.assertAlmostEqual(eng.current_t, 0.0, places=5)
+        # First tick past leadInSec (102.28 >= 102.02 + 0.25) anchors clock at 102.28; +0.50s -> t=0.50s (x=5.0)
+        clock[0] = 102.28
+        eng.on_render_frame("render_tick")
+        clock[0] = 102.78
+        eng.on_render_frame("render_tick")
+        self.assertAlmostEqual(eng.current_t, 0.5, places=4)
+        self.assertAlmostEqual(adapter.locked_poses[-1][0][0], 5.0, places=3)
+
+    def test_3d_gizmo_zero_leak_during_playback_and_alignment_apis(self):
+        class FakeShape(object):
+            def __init__(self, kind, store):
+                self.kind = kind
+                self.removed = False
+                self._store = store
+
+            def Remove(self):
+                self.removed = True
+                if self in self._store:
+                    self._store.remove(self)
+
+        class FakeDrawingComp(object):
+            def __init__(self):
+                self.shapes = []
+
+            def AddLineShape(self, a, b, color):
+                s = FakeShape("line", self.shapes)
+                self.shapes.append(s)
+                return s
+
+            def AddSphereShape(self, pos, radius, color, seg):
+                s = FakeShape("sphere", self.shapes)
+                self.shapes.append(s)
+                return s
+
+            def AddArrowShape(self, a, b, color, seg=8, head=0.25, radius=0.12):
+                s = FakeShape("arrow", self.shapes)
+                s.args = (a, b, color, seg, head, radius)
+                self.shapes.append(s)
+                return s
+
+            def AddTextShape(self, pos, text, color):
+                s = FakeShape("text", self.shapes)
+                self.shapes.append(s)
+                return s
+
+        fake_draw = FakeDrawingComp()
+        adapter = FakeCameraAdapter()
+        adapter.guides_enabled = False
+        adapter.get_drawing_comp = lambda: fake_draw
+        adapter.set_guides_overlay = lambda en: setattr(adapter, "guides_enabled", bool(en)) or True
+        adapter.pick_look_at_target = lambda max_dist=128.0: {"target": [10.5, 65.5, -4.5], "source": "raycast"}
+
+        eng = CinemaDirectorEngine(adapter=adapter, clock_fn=lambda: 0.0)
+        shot = {
+            "id": "gizmo_shot",
+            "keyframes": [
+                {"t": 0.0, "pos": [0.0, 70.0, 0.0], "rot": [0.0, 0.0, 0.0], "fov": 70.0, "lookAt": [0, 68, 10]},
+                {"t": 2.0, "pos": [10.0, 72.0, 5.0], "rot": [5.0, 45.0, 0.0], "fov": 60.0},
+            ],
+        }
+        eng.load_shot(shot)
+        show_res = eng.show_3d_path(None, 0)
+        self.assertTrue(show_res["ok"])
+        self.assertGreater(show_res["shape_count"], 10)
+        self.assertGreater(len(fake_draw.shapes), 10)
+
+        # Starting playback MUST auto-clear all 3D shapes so zero lines leak into capture
+        eng.play({"startT": 0.0})
+        self.assertEqual(len(fake_draw.shapes), 0)
+
+        # Stopping playback MUST restore the 3D gizmos automatically
+        eng.stop(restore=True)
+        self.assertGreater(len(fake_draw.shapes), 10)
+
+        # Guides overlay, teleport_to_pose, pick_look_at_target
+        eng.set_guides_overlay(True)
+        self.assertTrue(adapter.guides_enabled)
+        tp = eng.teleport_to_pose([3, 75, -2], [12, -90, 0], 55)
+        self.assertEqual(tp["pos"], [3.0, 75.0, -2.0])
+        self.assertEqual(adapter.current_fov, 55.0)
+        picked = eng.pick_look_at_target()
+        self.assertEqual(picked["target"], [10.5, 65.5, -4.5])
+
+        # Verify cinema_guides_overlay.json registered in _ui_defs.json
+        with open(os.path.join(RP_DIR, "ui", "_ui_defs.json"), "r") as f:
+            ui_defs = json.load(f)
+        self.assertIn("ui/cinema_guides_overlay.json", ui_defs["ui_defs"])
+
+    def test_v040_stage_vfx_sound_cues_and_injection_safety(self):
+        class FakeShape(object):
+            def __init__(self, kind, store, extra=None):
+                self.kind = kind
+                self.extra = extra
+                self._store = store
+
+            def Remove(self):
+                if self in self._store:
+                    self._store.remove(self)
+
+        class FakeDrawingComp(object):
+            def __init__(self):
+                self.shapes = []
+                self.remove_all_calls = 0
+
+            def AddLineShape(self, a, b, color):
+                s = FakeShape("line", self.shapes, (a, b, color))
+                self.shapes.append(s)
+                return s
+
+            def AddArrowShape(self, a, b, color, head_segs, head_len, radius):
+                # Enforce real ModSDK signature: head_segs is int >= 3, head_len/radius are float
+                assert isinstance(head_segs, int) and head_segs >= 3
+                assert isinstance(head_len, float) and head_len < 2.0
+                assert isinstance(radius, float) and radius > 0.0
+                s = FakeShape("arrow", self.shapes, (a, b, head_segs, head_len, radius))
+                self.shapes.append(s)
+                return s
+
+            def AddTextShape(self, pos, text, color):
+                s = FakeShape("text", self.shapes, text)
+                self.shapes.append(s)
+                return s
+
+            def RemoveAll(self):
+                self.remove_all_calls += 1
+                self.shapes = []
+
+        fake_draw = FakeDrawingComp()
+        adapter = FakeCameraAdapter()
+        adapter.get_drawing_comp = lambda: fake_draw
+        relayed = []
+        clock_val = [0.0]
+        eng = CinemaDirectorEngine(
+            adapter=adapter,
+            clock_fn=lambda: clock_val[0],
+            server_cue_sender=lambda c: relayed.append(c),
+        )
+
+        # Two VFX cues at identical t=0.0 must BOTH render (no 30Hz drop) + arrows use valid ModSDK signature
+        shot = {
+            "id": "vfx_sound_shot",
+            "name": u"中文镜头名称",
+            "keyframes": [
+                {"t": 0.0, "pos": [0, 70, 0], "rot": [0, 0, 0], "fov": 70},
+                {"t": 2.0, "pos": [10, 70, 0], "rot": [0, 0, 0], "fov": 70},
+            ],
+            "cues": [
+                {"id": "c_snd", "t": 0.0, "type": "sound", "payload": {"sound": "random.levelup", "volume": 0.8, "pitch": 1.2}},
+                {"id": "c_box", "t": 0.0, "type": "vfx_box", "payload": {"minPos": [0, 68, 0], "maxPos": [4, 72, 4], "style": "scan_volume", "label": u"能量核心", "duration": 2.0}},
+                {"id": "c_beam", "t": 0.0, "type": "vfx_beam", "payload": {"points": [[0, 70, 0], [8, 70, 0]], "speed": 4.0, "pulseCount": 2, "duration": 2.0}},
+                {"id": "c_blk", "t": 0.5, "type": "block_anim", "payload": {"style": "drop_bounce", "blocks": [{"pos": [2, 68, 2], "name": "minecraft:iron_block"}], "sound": "dig.stone"}},
+            ],
+        }
+        eng.load_shot(shot)
+        eng.play({"startT": 0.0})
+        # Stage VFX must stay active during playback (both box + beam + arrow rendered)
+        kinds = [s.kind for s in fake_draw.shapes]
+        self.assertIn("line", kinds)
+        self.assertIn("arrow", kinds)
+        self.assertIn("text", kinds)
+        self.assertEqual(len(relayed), 1)
+        self.assertEqual(relayed[0]["type"], "sound")
+
+        # Clearing gizmos while Stage VFX are active must NOT call RemoveAll and wipe Stage VFX!
+        eng._gizmo_renderer._active = True
+        eng._gizmo_renderer.clear()
+        self.assertEqual(fake_draw.remove_all_calls, 0)
+        self.assertGreater(len(fake_draw.shapes), 0)
+
+        # Advance to t=0.6 (triggers block_anim + animates beam) and then finish -> auto-clears Stage VFX
+        clock_val[0] = 0.6
+        eng.on_render_frame("render_tick")
+        self.assertEqual(len(relayed), 2)
+        self.assertEqual(relayed[1]["type"], "block_anim")
+        clock_val[0] = 2.1
+        eng.on_render_frame("render_tick")
+        self.assertEqual(eng.state, "completed")
+        self.assertEqual(len(fake_draw.shapes), 0)
+
+        # Framestep mode updates Stage VFX cleanly on step_frame()
+        eng.load_shot(shot)
+        eng.step_frame(0, 20)
+        self.assertGreater(len(fake_draw.shapes), 0)
+        eng.step_frame(40, 20)
+        self.assertEqual(len(fake_draw.shapes), 0)
+
+        # Server cue executor: valid sound + block_anim & command-injection rejection
+        fake_srv = FakeServerAdapter()
+        srv_exec = CinemaServerCueExecutor(adapter=fake_srv)
+        r_snd = srv_exec.execute_cue({"id": "s1", "t": 0.0, "type": "sound", "payload": {"sound": "random.levelup", "pos": [1, 70, 2], "volume": 1.0, "pitch": 1.0}})
+        self.assertTrue(r_snd["ok"])
+        self.assertIn("playsound random.levelup @a 1.00 70.00 2.00 1.00 1.00 0.00", fake_srv.commands[-1][0])
+
+        r_snd_global = srv_exec.execute_cue({"id": "s1b", "t": 0.0, "type": "sound", "payload": {"sound": "note.pling", "volume": 0.9, "pitch": 1.2}})
+        self.assertTrue(r_snd_global["ok"])
+        self.assertIn("execute as @a at @s run playsound note.pling @s ~ ~ ~ 0.90 1.20 0.90", fake_srv.commands[-1][0])
+
+        r_bad = srv_exec.execute_cue({"id": "s2", "t": 0.0, "type": "sound", "payload": {"sound": "random.levelup @a ~ ~ ~; op evil"}})
+        self.assertFalse(r_bad["ok"])
+
+        r_blk = srv_exec.execute_cue({"id": "b1", "t": 0.5, "type": "block_anim", "payload": {"blocks": [{"pos": [2, 68, 2], "name": "minecraft:iron_block"}], "particle": "minecraft:villager_happy", "sound": "dig.stone"}})
+        self.assertTrue(r_blk["ok"])
+        self.assertEqual(r_blk["placed"], 1)
+        self.assertTrue(r_blk["sound_played"])
+
+        # Reject invalid boolean / NaN coordinates in protocol.validate_cue
+        with self.assertRaises(ValueError):
+            protocol.validate_cue({"type": "sound", "payload": {"sound": "dig.stone", "pos": [True, 0, 0]}})
+
+        # Regression: show_3d_path() must defer drawing & not mutate active shot during playback
+        eng.load_shot(shot)
+        eng.play()
+        res_defer = eng.show_3d_path(shot, {"selectedKfIndex": 0})
+        self.assertTrue(res_defer.get("deferred"))
+        self.assertEqual(res_defer.get("shape_count"), 0)
+        eng.stop(restore=True)
+
+        # Regression: closed=True 360-deg loop must not reverse yaw at segment 0
+        orbit_shot = protocol.validate_shot({
+            "id": "closed_orbit",
+            "name": "Closed Orbit",
+            "closed": True,
+            "interpolation": "catmull_rom",
+            "keyframes": [
+                {"t": 0.0, "pos": [10, 70, 0], "rot": [0, 0, 0], "fov": 70, "easing": "linear"},
+                {"t": 1.0, "pos": [0, 70, 10], "rot": [0, 90, 0], "fov": 70, "easing": "linear"},
+                {"t": 2.0, "pos": [-10, 70, 0], "rot": [0, 180, 0], "fov": 70, "easing": "linear"},
+                {"t": 3.0, "pos": [0, 70, -10], "rot": [0, 270, 0], "fov": 70, "easing": "linear"},
+                {"t": 4.0, "pos": [10, 70, 0], "rot": [0, 0, 0], "fov": 70, "easing": "linear"},
+            ],
+        })
+        ev_orb = spline.CameraSplineEvaluator(orbit_shot)
+        mid0 = ev_orb.evaluate(0.5)
+        self.assertGreater(mid0["rot"][1], 20.0)
+        self.assertLess(mid0["rot"][1], 70.0)
 
 
 if __name__ == "__main__":

@@ -8,10 +8,11 @@ from __future__ import division
 import json
 import math
 import re
+import sys
 import time
 
 MOD_NAME = "CinemaDirector"
-MOD_VERSION = "0.2.0"
+MOD_VERSION = "0.4.0"
 
 SERVER_SYSTEM_NAME = "CinemaDirectorServer"
 CLIENT_SYSTEM_NAME = "CinemaDirectorClient"
@@ -20,6 +21,8 @@ UI_KEY = "cinema_driver_screen"
 UI_SCREEN_DEF = "cinema_driver.main"
 BLANK_HUD_UI_KEY = "cinema_blank_hud"
 BLANK_HUD_SCREEN_DEF = "cinema_blank_hud.main"
+GUIDES_HUD_UI_KEY = "cinema_guides_overlay"
+GUIDES_HUD_SCREEN_DEF = "cinema_guides_overlay.main"
 
 # Custom ModSDK event names
 EVENT_RUN_CUE = "CinemaRunCue"
@@ -52,10 +55,33 @@ INTERPOLATIONS = ("catmull_rom", "linear", "hermite")
 PROJECTION_MODES = ("perspective", "ortho_telephoto")
 SIMPLE_EASINGS = (
     "linear",
+    "step",
     "smoothstep",
+    "smootherstep",
+    "easeInSine",
+    "easeOutSine",
+    "easeInOutSine",
     "easeInQuad",
     "easeOutQuad",
+    "easeInOutQuad",
+    "easeInCubic",
+    "easeOutCubic",
     "easeInOutCubic",
+    "easeInQuart",
+    "easeOutQuart",
+    "easeInOutQuart",
+    "easeInQuint",
+    "easeOutQuint",
+    "easeInOutQuint",
+    "easeInExpo",
+    "easeOutExpo",
+    "easeInOutExpo",
+    "easeInCirc",
+    "easeOutCirc",
+    "easeInOutCirc",
+    "easeInBack",
+    "easeOutBack",
+    "easeInOutBack",
 )
 CUE_TYPES = (
     "command",
@@ -63,6 +89,11 @@ CUE_TYPES = (
     "weather",
     "camera_fx",
     "fov",
+    "sound",
+    "vfx_box",
+    "vfx_beam",
+    "block_anim",
+    "vfx_clear",
     "event",
     "scene_snapshot",
     "scene_restore",
@@ -82,14 +113,69 @@ _INTERP_ALIASES = {
 
 _EASING_ALIASES = {
     "linear": "linear",
+    "none": "linear",
+    "step": "step",
+    "hold": "step",
+    "constant": "step",
     "smoothstep": "smoothstep",
     "smooth_step": "smoothstep",
+    "smootherstep": "smootherstep",
+    "smoother_step": "smootherstep",
+    "ease": "easeInOutCubic",
+    "easein": "easeInCubic",
+    "ease_in": "easeInCubic",
+    "easeout": "easeOutCubic",
+    "ease_out": "easeOutCubic",
+    "easeinout": "easeInOutCubic",
+    "ease_in_out": "easeInOutCubic",
+    "easeinsine": "easeInSine",
+    "ease_in_sine": "easeInSine",
+    "easeoutsine": "easeOutSine",
+    "ease_out_sine": "easeOutSine",
+    "easeinoutsine": "easeInOutSine",
+    "ease_in_out_sine": "easeInOutSine",
     "easeinquad": "easeInQuad",
     "ease_in_quad": "easeInQuad",
     "easeoutquad": "easeOutQuad",
     "ease_out_quad": "easeOutQuad",
+    "easeinoutquad": "easeInOutQuad",
+    "ease_in_out_quad": "easeInOutQuad",
+    "easeincubic": "easeInCubic",
+    "ease_in_cubic": "easeInCubic",
+    "easeoutcubic": "easeOutCubic",
+    "ease_out_cubic": "easeOutCubic",
     "easeinoutcubic": "easeInOutCubic",
     "ease_in_out_cubic": "easeInOutCubic",
+    "easeinquart": "easeInQuart",
+    "ease_in_quart": "easeInQuart",
+    "easeoutquart": "easeOutQuart",
+    "ease_out_quart": "easeOutQuart",
+    "easeinoutquart": "easeInOutQuart",
+    "ease_in_out_quart": "easeInOutQuart",
+    "easeinquint": "easeInQuint",
+    "ease_in_quint": "easeInQuint",
+    "easeoutquint": "easeOutQuint",
+    "ease_out_quint": "easeOutQuint",
+    "easeinoutquint": "easeInOutQuint",
+    "ease_in_out_quint": "easeInOutQuint",
+    "easeinexpo": "easeInExpo",
+    "ease_in_expo": "easeInExpo",
+    "easeoutexpo": "easeOutExpo",
+    "ease_out_expo": "easeOutExpo",
+    "easeinoutexpo": "easeInOutExpo",
+    "ease_in_out_expo": "easeInOutExpo",
+    "easeincirc": "easeInCirc",
+    "ease_in_circ": "easeInCirc",
+    "easeoutcirc": "easeOutCirc",
+    "ease_out_circ": "easeOutCirc",
+    "easeinoutcirc": "easeInOutCirc",
+    "ease_in_out_circ": "easeInOutCirc",
+    "easeinback": "easeInBack",
+    "ease_in_back": "easeInBack",
+    "easeoutback": "easeOutBack",
+    "ease_out_back": "easeOutBack",
+    "easeinoutback": "easeInOutBack",
+    "ease_in_out_back": "easeInOutBack",
 }
 
 _CUBIC_BEZIER_RE = re.compile(
@@ -210,11 +296,13 @@ def parse_rot(raw, field_name="rot"):
     return [pitch, yaw, roll]
 
 
-def parse_easing(spec):
+def parse_easing(spec, strict=False):
     """Validate and normalize an easing curve specification.
 
-    Returns either a canonical string (e.g. 'smoothstep') or a dict:
+    Returns either a canonical string (e.g. 'smoothstep', 'easeOutCubic') or a dict:
     {'type': 'cubicBezier', 'points': [x1, y1, x2, y2]}.
+    When strict is False (default for live shots), unknown strings safely fall back
+    to 'smoothstep' so shots never crash on unrecognized future curve names.
     """
     if spec is None:
         return "smoothstep"
@@ -232,11 +320,15 @@ def parse_easing(spec):
             y2 = to_float(pts[3], field_name="cubicBezier.y2")
             return {"type": "cubicBezier", "points": [x1, y1, x2, y2]}
         if isinstance(etype, STRING_TYPES):
-            return parse_easing(etype)
-        raise ValueError("Unsupported easing dict: %r" % (spec,))
+            return parse_easing(etype, strict=strict)
+        if strict:
+            raise ValueError("Unsupported easing dict: %r" % (spec,))
+        return "smoothstep"
 
     if not isinstance(spec, STRING_TYPES):
-        raise ValueError("Easing must be a string or dict, got %r" % (type(spec),))
+        if strict:
+            raise ValueError("Easing must be a string or dict, got %r" % (type(spec),))
+        return "smoothstep"
 
     text = spec.strip()
     if not text:
@@ -250,12 +342,14 @@ def parse_easing(spec):
         y2 = to_float(match.group(4), field_name="cubicBezier.y2")
         return {"type": "cubicBezier", "points": [x1, y1, x2, y2]}
 
-    key = text.lower().replace("-", "_")
+    key = text.lower().replace("-", "_").replace(" ", "_")
     canonical = _EASING_ALIASES.get(key)
     if canonical is None:
         canonical = _EASING_ALIASES.get(key.replace("_", ""))
     if canonical is None:
-        raise ValueError("Unknown easing curve: %r" % (spec,))
+        if strict:
+            raise ValueError("Unknown easing curve: %r" % (spec,))
+        return "smoothstep"
     return canonical
 
 
@@ -363,6 +457,11 @@ def validate_session(raw):
         FOV_MAX,
     )
     camera_shake = validate_camera_shake(raw.get("cameraShake", raw.get("camera_shake")))
+    lead_in_sec = clamp(
+        to_float(raw.get("leadInSec", raw.get("lead_in_sec", 0.0)), 0.0, "session.leadInSec"),
+        0.0,
+        5.0,
+    )
 
     return {
         "mode": mode,
@@ -378,6 +477,7 @@ def validate_session(raw):
         "orthoDistance": ortho_dist,
         "orthoFov": ortho_fov,
         "cameraShake": camera_shake,
+        "leadInSec": lead_in_sec,
     }
 
 
@@ -419,22 +519,42 @@ def validate_keyframe(raw, index=0):
     }
 
 
+def safe_text(val, default=""):
+    """Convert value to a Py2/Py3-safe text string without UnicodeEncodeError."""
+    if val is None:
+        return default
+    if isinstance(val, STRING_TYPES):
+        return val
+    try:
+        return str(val)
+    except Exception:
+        return default
+
+
+def safe_utf8_bytes(val):
+    """Convert text to UTF-8 bytes in Py2 (or str in Py3) for ModSDK C++ APIs."""
+    text = safe_text(val, "")
+    if sys.version_info[0] == 2:
+        if isinstance(text, unicode):  # noqa: F821
+            return text.encode("utf-8")
+    return text
+
+
 def validate_cue(raw, index=0):
     """Validate and normalize a single Cue dict."""
     if not isinstance(raw, dict):
         raise ValueError("Cue[%d] must be an object" % index)
 
     cue_id = raw.get("id")
-    if cue_id is None or not str(cue_id).strip():
-        cue_id = "cue_%d" % index
-    else:
-        cue_id = str(cue_id)
+    cue_id_str = safe_text(cue_id, "").strip()
+    if not cue_id_str:
+        cue_id_str = "cue_%d" % index
 
     t = to_float(raw.get("t", 0.0), 0.0, "cues[%d].t" % index)
     if t < 0.0:
         raise ValueError("cues[%d].t must be >= 0" % index)
 
-    ctype = str(raw.get("type", "")).strip().lower()
+    ctype = safe_text(raw.get("type", ""), "").strip().lower()
     if ctype not in CUE_TYPES:
         raise ValueError("cues[%d].type invalid: %r (expected one of %r)" % (index, ctype, CUE_TYPES))
 
@@ -444,8 +564,43 @@ def validate_cue(raw, index=0):
     if not isinstance(payload, dict):
         raise ValueError("cues[%d].payload must be an object" % index)
 
+    # Validate key fields for M3 scene VFX & audio cues early
+    if ctype == "sound":
+        snd = safe_text(payload.get("sound", payload.get("name", "")), "").strip()
+        if not snd:
+            raise ValueError("cues[%d].payload.sound is required" % index)
+        to_float(payload.get("volume", 1.0), 1.0, "cues[%d].payload.volume" % index)
+        to_float(payload.get("pitch", 1.0), 1.0, "cues[%d].payload.pitch" % index)
+        if payload.get("pos") is not None:
+            parse_vec3(payload.get("pos"), field_name="cues[%d].payload.pos" % index)
+    elif ctype == "vfx_box":
+        mn = payload.get("minPos", payload.get("min"))
+        mx = payload.get("maxPos", payload.get("max"))
+        if mn is not None:
+            parse_vec3(mn, field_name="cues[%d].payload.minPos" % index)
+        if mx is not None:
+            parse_vec3(mx, field_name="cues[%d].payload.maxPos" % index)
+        to_float(payload.get("duration", 4.0), 4.0, "cues[%d].payload.duration" % index)
+    elif ctype == "vfx_beam":
+        pts = payload.get("points")
+        if not isinstance(pts, (list, tuple)) or len(pts) < 2:
+            raise ValueError("cues[%d].payload.points must contain at least 2 points" % index)
+        for p_idx, pt in enumerate(pts):
+            parse_vec3(pt, field_name="cues[%d].payload.points[%d]" % (index, p_idx))
+        to_float(payload.get("duration", 4.0), 4.0, "cues[%d].payload.duration" % index)
+    elif ctype == "block_anim":
+        if payload.get("origin") is not None:
+            parse_vec3(payload.get("origin"), field_name="cues[%d].payload.origin" % index)
+        blocks = payload.get("blocks")
+        if blocks is not None:
+            if not isinstance(blocks, (list, tuple)):
+                raise ValueError("cues[%d].payload.blocks must be a list" % index)
+            for b_idx, blk in enumerate(blocks[:64]):
+                if isinstance(blk, dict) and blk.get("pos") is not None:
+                    parse_vec3(blk.get("pos"), field_name="cues[%d].payload.blocks[%d].pos" % (index, b_idx))
+
     return {
-        "id": cue_id,
+        "id": cue_id_str,
         "t": t,
         "type": ctype,
         "payload": dict(payload),
@@ -458,8 +613,8 @@ def validate_shot(raw):
     if not isinstance(data, dict):
         raise ValueError("Shot must be a JSON object")
 
-    shot_id = str(data.get("id", "shot_default")).strip() or "shot_default"
-    shot_name = str(data.get("name", shot_id))
+    shot_id = safe_text(data.get("id", "shot_default"), "shot_default").strip() or "shot_default"
+    shot_name = safe_text(data.get("name", shot_id), shot_id)
 
     interp_raw = str(data.get("interpolation", "catmull_rom")).strip().lower()
     interpolation = _INTERP_ALIASES.get(interp_raw)
@@ -469,6 +624,7 @@ def validate_shot(raw):
     tension = clamp(to_float(data.get("tension", 0.5), 0.5, "shot.tension"), -1.0, 1.0)
     closed = bool(data.get("closed", False))
     loop = bool(data.get("loop", False))
+    constant_speed = bool(data.get("constantSpeed", data.get("constant_speed", False)))
 
     raw_kfs = data.get("keyframes")
     if not isinstance(raw_kfs, (list, tuple)) or len(raw_kfs) < 1:
@@ -508,6 +664,7 @@ def validate_shot(raw):
         "tension": tension,
         "closed": closed,
         "loop": loop,
+        "constantSpeed": constant_speed,
         "duration": float(duration),
         "keyframes": keyframes,
         "cues": cues,

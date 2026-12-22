@@ -199,9 +199,12 @@ def run_cue(cue_json):
         if isinstance(cue_obj, dict):
             cue_type = str(cue_obj.get("type", "")).strip().lower()
 
-        if cue_type in ("camera_fx", "fov"):
+        if cue_type in ("camera_fx", "fov", "vfx_box", "vfx_beam", "vfx_clear", "block_anim"):
             if client is not None:
-                return make_response(True, client.engine.run_cue(cue_obj))
+                res = client.engine.run_cue(cue_obj)
+                if isinstance(res, dict):
+                    return make_response(bool(res.get("ok", True)), res, res.get("error"))
+                return make_response(True, res)
             if server is not None:
                 relayed = server.relay_control_to_client("run_cue", cue_obj)
                 return make_response(relayed, {"relayed": relayed, "type": cue_type})
@@ -431,5 +434,74 @@ def clear_warmup_areas(restore_players=True):
             res = client.engine.clear_warmup_areas(restore_players=bool(restore_players))
             return make_response(True, res)
         return make_response(False, None, "CinemaDirector system not initialized")
+    except Exception as exc:
+        return make_response(False, None, str(exc))
+
+
+def preview_shot(shot_json=None, opts_json=None):
+    """Atomic single-RPC preview with deferred first-frame anchor & lead-in hold."""
+    try:
+        client = _resolve_client()
+        if client is not None:
+            res = client.engine.preview_shot(shot_json, opts_json)
+            return make_response(True, res)
+        return make_response(False, None, "preview_shot must run on client side")
+    except Exception as exc:
+        return make_response(False, None, str(exc))
+
+
+def show_3d_path(shot_json=None, opts_json=None):
+    """Render in-world 3D spline trajectory, keyframe nodes, look-at rays, and frustum."""
+    try:
+        client = _resolve_client()
+        if client is None:
+            return make_response(False, None, "show_3d_path must run on client side")
+        res = client.engine.show_3d_path(shot_json, opts_json)
+        return make_response(bool(res.get("ok", True)), res, res.get("reason") or res.get("error"))
+    except Exception as exc:
+        return make_response(False, None, str(exc))
+
+
+def hide_3d_path():
+    """Clear in-world 3D trajectory gizmos."""
+    try:
+        client = _resolve_client()
+        if client is None:
+            return make_response(False, None, "hide_3d_path must run on client side")
+        return make_response(True, client.engine.hide_3d_path())
+    except Exception as exc:
+        return make_response(False, None, str(exc))
+
+
+def set_guides_overlay(enabled=True):
+    """Toggle in-game composition guides overlay (rule-of-thirds / 2.39:1 safe lines)."""
+    try:
+        client = _resolve_client()
+        if client is None:
+            return make_response(False, None, "set_guides_overlay must run on client side")
+        res = client.engine.set_guides_overlay(bool(enabled))
+        return make_response(bool(res.get("ok", True)), res, res.get("error"))
+    except Exception as exc:
+        return make_response(False, None, str(exc))
+
+
+def teleport_to_pose(pos, rot, fov=None):
+    """Jump and lock camera directly onto a keyframe pose for WYSIWYG alignment."""
+    try:
+        client = _resolve_client()
+        if client is None:
+            return make_response(False, None, "teleport_to_pose must run on client side")
+        return make_response(True, client.engine.teleport_to_pose(pos, rot, fov))
+    except Exception as exc:
+        return make_response(False, None, str(exc))
+
+
+def pick_look_at_target():
+    """Raycast current crosshair target for 1-click keyframe Look-At assignment."""
+    try:
+        client = _resolve_client()
+        if client is None:
+            return make_response(False, None, "pick_look_at_target must run on client side")
+        return make_response(True, client.engine.pick_look_at_target())
     except Exception as exc:
         return make_response(False, None, str(exc))

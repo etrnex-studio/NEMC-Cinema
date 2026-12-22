@@ -8,6 +8,8 @@ Strictly Python 2.7 compatible (NetEase Bedrock ModSDK runtime).
 """
 from __future__ import division
 
+import re
+
 from ..common.protocol import (
     CLIENT_SYSTEM_NAME,
     EVENT_CLIENT_STATUS,
@@ -30,6 +32,7 @@ from ..common.protocol import (
     clamp,
     compute_shot_bbox,
     parse_json_arg,
+    parse_vec3,
     to_float,
     validate_cue,
 )
@@ -199,7 +202,14 @@ class _ModSdkServerAdapter(object):
         out = {}
         for pid in self.get_player_list():
             try:
-                pos = cf.CreatePos(pid).GetPos()
+                pos_comp = cf.CreatePos(pid)
+                pos = None
+                if hasattr(pos_comp, "GetFootPos"):
+                    pos = pos_comp.GetFootPos()
+                if pos is None:
+                    eye_pos = pos_comp.GetPos()
+                    if eye_pos is not None:
+                        pos = (float(eye_pos[0]), float(eye_pos[1]) - 1.62, float(eye_pos[2]))
                 rot = cf.CreateRot(pid).GetRot()
                 out[pid] = {
                     "pos": [float(pos[0]), float(pos[1]), float(pos[2])] if pos else None,
@@ -325,12 +335,29 @@ class _ModSdkServerAdapter(object):
             return False
         # Pad by (-16, 0, -16) / (+16, 64, +16) because ModSDK iterates
         # xrange(minx >> 4, maxx >> 4) with an exclusive upper bound.
-        pmin = (int(min_pos[0]) - 16, int(min_pos[1]), int(min_pos[2]) - 16)
-        pmax = (int(max_pos[0]) + 16, min(319, int(max_pos[1]) + 64), int(max_pos[2]) + 16)
+        min_y = min(318, max(-64, int(min_pos[1])))
+        max_y = min(319, max(min_y + 1, int(max_pos[1]) + 64))
+        pmin = (int(min_pos[0]) - 16, min_y, int(min_pos[2]) - 16)
+        pmax = (int(max_pos[0]) + 16, max_y, int(max_pos[2]) + 16)
         try:
             return bool(comp.DoTaskOnChunkAsync(int(dimension_id), pmin, pmax, callback))
         except Exception:
             return False
+
+
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_MAX_IDENT_LEN = 128
+
+
+def _is_safe_ident(val):
+    if not isinstance(val, STRING_TYPES):
+        return False
+    s = val.strip()
+    return 0 < len(s) <= _MAX_IDENT_LEN and bool(_SAFE_IDENT_RE.match(s))
+
+
+def _fmt_coord(v):
+    return "%.2f" % to_float(v, 0.0, "coord")
 
 
 class CinemaServerCueExecutor(object):
@@ -519,6 +546,95 @@ class CinemaServerCueExecutor(object):
             result["ok"] = bool(res.get("restored", False))
             result["detail"] = res
 
+        elif ctype == "sound":
+            snd = payload.get("sound", payload.get("name", ""))
+            if not _is_safe_ident(snd):
+                result["ok"] = False
+                result["error"] = "Invalid sound identifier"
+            else:
+                try:
+                    vol = clamp(to_float(payload.get("volume", 1.0), 1.0, "sound.volume"), 0.0, 10.0)
+                    pitch = clamp(to_float(payload.get("pitch", 1.0), 1.0, "sound.pitch"), 0.2, 4.0)
+                    pos_raw = payload.get("pos")
+                    default_min_vol = 0.0 if pos_raw is not None else clamp(vol, 0.0, 1.0)
+                    min_vol = clamp(to_float(payload.get("minVolume", default_min_vol), default_min_vol, "sound.minVolume"), 0.0, 1.0)
+                    if pos_raw is not None:
+                        pos = parse_vec3(pos_raw, field_name="sound.pos")
+                        coord_str = "%s %s %s" % (_fmt_coord(pos[0]), _fmt_coord(pos[1]), _fmt_coord(pos[2]))
+                        cmd = "playsound %s @a %s %.2f %.2f %.2f" % (snd.strip(), coord_str, vol, pitch, min_vol)
+                    else:
+                        # Execute at each player's own coordinates so server-console playsound is always audible
+                        cmd = "execute as @a at @s run playsound %s @s ~ ~ ~ %.2f %.2f %.2f" % (
+                            snd.strip(),
+                            vol,
+                            pitch,
+                            min_vol,
+                        )
+                    result["ok"] = self.adapter.run_command(cmd, player_id=payload.get("playerId", player_id), show_output=False)
+                    result["command"] = cmd
+                except Exception as exc:
+                    result["ok"] = False
+                    result["error"] = str(exc)
+
+        elif ctype == "block_anim":
+            target_pid = payload.get("playerId", player_id)
+            placed = 0
+            sound_played = False
+            struct_name = payload.get("structureName", payload.get("structure"))
+            if _is_safe_ident(struct_name) and payload.get("origin") is not None:
+                try:
+                    origin = parse_vec3(payload.get("origin"), field_name="block_anim.origin")
+                    cmd = "structure load %s %d %d %d" % (
+                        struct_name.strip(),
+                        int(round(origin[0])),
+                        int(round(origin[1])),
+                        int(round(origin[2])),
+                    )
+                    if self.adapter.run_command(cmd, player_id=target_pid, show_output=False):
+                        placed += 1
+                except Exception:
+                    pass
+            blocks = payload.get("blocks")
+            if isinstance(blocks, list):
+                for blk in blocks[:64]:
+                    if not isinstance(blk, dict):
+                        continue
+                    bname = blk.get("name") or blk.get("block") or ""
+                    if not _is_safe_ident(bname) or blk.get("pos") is None:
+                        continue
+                    try:
+                        bpos = parse_vec3(blk.get("pos"), field_name="block_anim.block.pos")
+                    except Exception:
+                        continue
+                    bx, by, bz = int(round(bpos[0])), int(round(bpos[1])), int(round(bpos[2]))
+                    cmd = "setblock %d %d %d %s" % (bx, by, bz, bname.strip())
+                    if self.adapter.run_command(cmd, player_id=target_pid, show_output=False):
+                        placed += 1
+                    ptcl = blk.get("particle") or payload.get("particle")
+                    if _is_safe_ident(ptcl):
+                        self.adapter.run_command(
+                            "particle %s %.2f %.2f %.2f" % (ptcl.strip(), bx + 0.5, by + 0.5, bz + 0.5),
+                            player_id=target_pid,
+                            show_output=False,
+                        )
+            snd = payload.get("sound")
+            if _is_safe_ident(snd):
+                try:
+                    svol = clamp(to_float(payload.get("volume", 0.9), 0.9, "block_anim.volume"), 0.0, 10.0)
+                    spitch = clamp(to_float(payload.get("pitch", 1.0), 1.0, "block_anim.pitch"), 0.2, 4.0)
+                    smin = clamp(to_float(payload.get("minVolume", svol), svol, "block_anim.minVolume"), 0.0, 1.0)
+                    if self.adapter.run_command(
+                        "execute as @a at @s run playsound %s @s ~ ~ ~ %.2f %.2f %.2f" % (snd.strip(), svol, spitch, smin),
+                        player_id=target_pid,
+                        show_output=False,
+                    ):
+                        sound_played = True
+                except Exception:
+                    pass
+            result["ok"] = placed > 0 or sound_played or bool(payload.get("visualOnly", False))
+            result["placed"] = placed
+            result["sound_played"] = sound_played
+
         elif ctype == "event":
             if self._event_broadcaster is not None:
                 self._event_broadcaster(payload)
@@ -614,6 +730,15 @@ class CinemaDirectorServer(_ServerSystemBase):
             snap = self.executor.adapter.snapshot_players()
             if pid in snap:
                 self._follow_saved_players[pid] = snap[pid]
+        # Immediately align player position with initial camera pose at t=0 so 3D audio & chunks stay centered
+        pos = args.get("pos")
+        if isinstance(pos, (list, tuple)) and len(pos) == 3:
+            try:
+                cf = self.executor.adapter._comp_factory()
+                if cf is not None:
+                    cf.CreatePos(pid).SetPos((float(pos[0]), float(pos[1]), float(pos[2])))
+            except Exception:
+                pass
 
     def _on_follow_pos(self, args):
         if not isinstance(args, dict):

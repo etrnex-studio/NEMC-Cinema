@@ -289,18 +289,97 @@ def evaluate_easing(easing_spec, u):
 
     if spec == "linear":
         return t
+    if spec == "step":
+        return 1.0 if t >= 1.0 else 0.0
     if spec == "smoothstep":
         return t * t * (3.0 - 2.0 * t)
+    if spec == "smootherstep":
+        return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+    if spec == "easeInSine":
+        return 1.0 - math.cos((t * math.pi) * 0.5)
+    if spec == "easeOutSine":
+        return math.sin((t * math.pi) * 0.5)
+    if spec == "easeInOutSine":
+        return -0.5 * (math.cos(math.pi * t) - 1.0)
     if spec == "easeInQuad":
         return t * t
     if spec == "easeOutQuad":
         inv = 1.0 - t
         return 1.0 - inv * inv
+    if spec == "easeInOutQuad":
+        if t < 0.5:
+            return 2.0 * t * t
+        inv = -2.0 * t + 2.0
+        return 1.0 - (inv * inv) * 0.5
+    if spec == "easeInCubic":
+        return t * t * t
+    if spec == "easeOutCubic":
+        inv = 1.0 - t
+        return 1.0 - inv * inv * inv
     if spec == "easeInOutCubic":
         if t < 0.5:
             return 4.0 * t * t * t
         inv = -2.0 * t + 2.0
-        return 1.0 - (inv * inv * inv) / 2.0
+        return 1.0 - (inv * inv * inv) * 0.5
+    if spec == "easeInQuart":
+        return t * t * t * t
+    if spec == "easeOutQuart":
+        inv = 1.0 - t
+        return 1.0 - inv * inv * inv * inv
+    if spec == "easeInOutQuart":
+        if t < 0.5:
+            return 8.0 * t * t * t * t
+        inv = -2.0 * t + 2.0
+        return 1.0 - (inv * inv * inv * inv) * 0.5
+    if spec == "easeInQuint":
+        return t * t * t * t * t
+    if spec == "easeOutQuint":
+        inv = 1.0 - t
+        return 1.0 - inv * inv * inv * inv * inv
+    if spec == "easeInOutQuint":
+        if t < 0.5:
+            return 16.0 * t * t * t * t * t
+        inv = -2.0 * t + 2.0
+        return 1.0 - (inv * inv * inv * inv * inv) * 0.5
+    if spec == "easeInExpo":
+        return 0.0 if t <= 0.0 else (2.0 ** (10.0 * t - 10.0))
+    if spec == "easeOutExpo":
+        return 1.0 if t >= 1.0 else (1.0 - (2.0 ** (-10.0 * t)))
+    if spec == "easeInOutExpo":
+        if t <= 0.0:
+            return 0.0
+        if t >= 1.0:
+            return 1.0
+        if t < 0.5:
+            return (2.0 ** (20.0 * t - 10.0)) * 0.5
+        return (2.0 - (2.0 ** (-20.0 * t + 10.0))) * 0.5
+    if spec == "easeInCirc":
+        return 1.0 - math.sqrt(max(0.0, 1.0 - t * t))
+    if spec == "easeOutCirc":
+        inv = t - 1.0
+        return math.sqrt(max(0.0, 1.0 - inv * inv))
+    if spec == "easeInOutCirc":
+        if t < 0.5:
+            return (1.0 - math.sqrt(max(0.0, 1.0 - (2.0 * t) * (2.0 * t)))) * 0.5
+        inv = -2.0 * t + 2.0
+        return (math.sqrt(max(0.0, 1.0 - inv * inv)) + 1.0) * 0.5
+    if spec == "easeInBack":
+        c1 = 1.70158
+        c3 = c1 + 1.0
+        return c3 * t * t * t - c1 * t * t
+    if spec == "easeOutBack":
+        c1 = 1.70158
+        c3 = c1 + 1.0
+        inv = t - 1.0
+        return 1.0 + c3 * inv * inv * inv + c1 * inv * inv
+    if spec == "easeInOutBack":
+        c1 = 1.70158
+        c2 = c1 * 1.525
+        if t < 0.5:
+            two_t = 2.0 * t
+            return (two_t * two_t * ((c2 + 1.0) * two_t - c2)) * 0.5
+        two_t = 2.0 * t - 2.0
+        return (two_t * two_t * ((c2 + 1.0) * two_t + c2) + 2.0) * 0.5
     return t
 
 
@@ -391,6 +470,7 @@ class CameraSplineEvaluator(object):
         self.interpolation = self.shot["interpolation"]
         self.tension = self.shot["tension"]
         self.closed = self.shot["closed"]
+        self.constant_speed = bool(self.shot.get("constantSpeed", False))
         self.duration = self.shot["duration"]
         self._unwrapped_yaws = []
         self._unwrapped_rolls = []
@@ -399,6 +479,51 @@ class CameraSplineEvaluator(object):
         self._segments = []
         self._precompute_angles()
         self._precompute_segments()
+
+    def _build_arc_lut(self, p0, p1, p2, p3, pos_knots, interp, samples=32):
+        """Precompute normalized cumulative arc-length LUT for constant-speed traversal."""
+        if interp == "linear" or dist3(p1, p2) <= _EPS:
+            return None
+        cum = [0.0]
+        prev = p1
+        tens = self.tension
+        for i in range(1, samples + 1):
+            uu = float(i) / float(samples)
+            if interp == "hermite":
+                pt = eval_hermite_vec3(p0, p1, p2, p3, uu, tens)
+            else:
+                pt = eval_catmull_rom_vec3(p0, p1, p2, p3, uu, 0.5, knots=pos_knots)
+            cum.append(cum[-1] + dist3(prev, pt))
+            prev = pt
+        total = cum[-1]
+        if total <= _EPS:
+            return None
+        return [c / total for c in cum]
+
+    def _remap_arc_u(self, lut, target_frac):
+        """Invert normalized arc-length LUT via binary search to find curve param u."""
+        if lut is None:
+            return target_frac
+        f = clamp(target_frac, 0.0, 1.0)
+        n = len(lut) - 1
+        if f <= 0.0:
+            return 0.0
+        if f >= 1.0:
+            return 1.0
+        lo = 0
+        hi = n
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if lut[mid] < f:
+                lo = mid + 1
+            else:
+                hi = mid
+        idx = max(1, lo)
+        d0 = lut[idx - 1]
+        d1 = lut[idx]
+        span = d1 - d0
+        local = (f - d0) / span if span > 1e-9 else 0.0
+        return (float(idx - 1) + local) / float(n)
 
     def _precompute_segments(self):
         """Precompute per-segment control points & knots for zero-overhead 350+ Hz eval."""
@@ -411,10 +536,10 @@ class CameraSplineEvaluator(object):
 
         for seg_idx in range(n - 1):
             p0, p1, p2, p3 = self._get_vec3_neighbors(positions.__getitem__, seg_idx)
-            r_p = self._get_scalar_neighbors(self._effective_pitches, seg_idx)
-            r_y = self._get_scalar_neighbors(self._unwrapped_yaws, seg_idx)
-            r_r = self._get_scalar_neighbors(self._unwrapped_rolls, seg_idx)
-            r_f = self._get_scalar_neighbors(self._fovs, seg_idx)
+            r_p = self._get_scalar_neighbors(self._effective_pitches, seg_idx, is_angle=False)
+            r_y = self._get_scalar_neighbors(self._unwrapped_yaws, seg_idx, is_angle=True)
+            r_r = self._get_scalar_neighbors(self._unwrapped_rolls, seg_idx, is_angle=True)
+            r_f = self._get_scalar_neighbors(self._fovs, seg_idx, is_angle=False)
 
             if interp == "catmull_rom":
                 pos_knots = _catmull_rom_knots_vec3(p0, p1, p2, p3, 0.5)
@@ -450,6 +575,8 @@ class CameraSplineEvaluator(object):
                 else:
                     lookat_info = ("lerp", t1_pt, t2_pt)
 
+            arc_lut = self._build_arc_lut(p0, p1, p2, p3, pos_knots, interp) if self.constant_speed else None
+
             self._segments.append((
                 (p0, p1, p2, p3),
                 pos_knots,
@@ -459,6 +586,7 @@ class CameraSplineEvaluator(object):
                 r_r,
                 r_f,
                 lookat_info,
+                arc_lut,
             ))
 
     def _precompute_angles(self):
@@ -488,43 +616,53 @@ class CameraSplineEvaluator(object):
                 self._unwrapped_yaws.append(prev_yaw + shortest_delta_deg(prev_yaw, yaw))
                 self._unwrapped_rolls.append(prev_roll + shortest_delta_deg(prev_roll, roll))
 
+    def _is_coincident_loop(self):
+        n = len(self.keyframes)
+        return self.closed and n > 2 and dist3(self.keyframes[0]["pos"], self.keyframes[n - 1]["pos"]) <= 1e-4
+
     def _get_vec3_neighbors(self, getter, i):
         """Return 4 control points (P0, P1, P2, P3) for segment i -> i+1."""
         n = len(self.keyframes)
         p1 = getter(i)
         p2 = getter(i + 1)
+        coinc = self._is_coincident_loop()
         if i > 0:
             p0 = getter(i - 1)
         elif self.closed and n > 2:
-            p0 = getter(n - 1)
+            p0 = getter(n - 2 if coinc else n - 1)
         else:
             p0 = [2.0 * p1[0] - p2[0], 2.0 * p1[1] - p2[1], 2.0 * p1[2] - p2[2]]
 
         if i + 2 < n:
             p3 = getter(i + 2)
         elif self.closed and n > 2:
-            p3 = getter(0)
+            p3 = getter(1 if coinc else 0)
         else:
             p3 = [2.0 * p2[0] - p1[0], 2.0 * p2[1] - p1[1], 2.0 * p2[2] - p1[2]]
 
         return (p0, p1, p2, p3)
 
-    def _get_scalar_neighbors(self, values, i):
+    def _get_scalar_neighbors(self, values, i, is_angle=False):
         """Return 4 scalar control values (v0, v1, v2, v3) for segment i -> i+1."""
         n = len(values)
         v1 = values[i]
         v2 = values[i + 1]
+        coinc = self._is_coincident_loop()
         if i > 0:
             v0 = values[i - 1]
         elif self.closed and n > 2:
-            v0 = values[n - 1]
+            prev_idx = (n - 2) if coinc else (n - 1)
+            raw_prev = values[prev_idx]
+            v0 = (v1 + shortest_delta_deg(v1, raw_prev)) if is_angle else raw_prev
         else:
             v0 = 2.0 * v1 - v2
 
         if i + 2 < n:
             v3 = values[i + 2]
         elif self.closed and n > 2:
-            v3 = values[0]
+            next_idx = 1 if coinc else 0
+            raw_next = values[next_idx]
+            v3 = (v2 + shortest_delta_deg(v2, raw_next)) if is_angle else raw_next
         else:
             v3 = 2.0 * v2 - v1
 
@@ -596,6 +734,9 @@ class CameraSplineEvaluator(object):
         r_r = seg[5]
         r_f = seg[6]
         lookat_info = seg[7]
+        arc_lut = seg[8]
+        if arc_lut is not None:
+            u = self._remap_arc_u(arc_lut, u)
 
         interp = self.interpolation
         if interp == "linear":

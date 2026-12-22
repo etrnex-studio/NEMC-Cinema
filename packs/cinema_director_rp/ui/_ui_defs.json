@@ -1,6 +1,7 @@
 {
     "ui_defs": [
         "ui/cinema_driver_screen.json",
-        "ui/cinema_blank_hud.json"
+        "ui/cinema_blank_hud.json",
+        "ui/cinema_guides_overlay.json"
     ]
 }

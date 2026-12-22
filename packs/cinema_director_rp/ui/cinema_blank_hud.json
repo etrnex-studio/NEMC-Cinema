@@ -2,7 +2,7 @@
     "namespace": "cinema_blank_hud",
     "main": {
         "type": "screen",
-        "is_showing_menu": true,
+        "is_showing_menu": false,
         "render_game_behind": true,
         "render_only_when_topmost": true,
         "force_render_below": false,

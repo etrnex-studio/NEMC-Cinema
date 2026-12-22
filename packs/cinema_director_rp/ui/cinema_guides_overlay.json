@@ -1,0 +1,104 @@
+{
+    "namespace": "cinema_guides_overlay",
+    "guide_line": {
+        "type": "image",
+        "texture": "textures/ui/White",
+        "color": [0.95, 0.98, 1.0],
+        "alpha": 0.32,
+        "layer": 100
+    },
+    "safe_line": {
+        "type": "image",
+        "texture": "textures/ui/White",
+        "color": [0.36, 0.78, 1.0],
+        "alpha": 0.45,
+        "layer": 101
+    },
+    "main": {
+        "type": "screen",
+        "is_showing_menu": false,
+        "render_game_behind": true,
+        "render_only_when_topmost": false,
+        "force_render_below": false,
+        "absorbs_input": false,
+        "always_accepts_input": false,
+        "should_steal_mouse": false,
+        "is_modal": false,
+        "low_frequency_rendering": false,
+        "send_telemetry": false,
+        "controls": [
+            {
+                "root": {
+                    "type": "panel",
+                    "size": ["100%", "100%"],
+                    "controls": [
+                        {
+                            "thirds_v1@cinema_guides_overlay.guide_line": {
+                                "size": [1, "100%"],
+                                "anchor_from": "top_left",
+                                "anchor_to": "top_left",
+                                "offset": ["33.33%", 0]
+                            }
+                        },
+                        {
+                            "thirds_v2@cinema_guides_overlay.guide_line": {
+                                "size": [1, "100%"],
+                                "anchor_from": "top_left",
+                                "anchor_to": "top_left",
+                                "offset": ["66.66%", 0]
+                            }
+                        },
+                        {
+                            "thirds_h1@cinema_guides_overlay.guide_line": {
+                                "size": ["100%", 1],
+                                "anchor_from": "top_left",
+                                "anchor_to": "top_left",
+                                "offset": [0, "33.33%"]
+                            }
+                        },
+                        {
+                            "thirds_h2@cinema_guides_overlay.guide_line": {
+                                "size": ["100%", 1],
+                                "anchor_from": "top_left",
+                                "anchor_to": "top_left",
+                                "offset": [0, "66.66%"]
+                            }
+                        },
+                        {
+                            "center_h@cinema_guides_overlay.safe_line": {
+                                "size": [18, 1],
+                                "anchor_from": "center",
+                                "anchor_to": "center",
+                                "offset": [0, 0]
+                            }
+                        },
+                        {
+                            "center_v@cinema_guides_overlay.safe_line": {
+                                "size": [1, 18],
+                                "anchor_from": "center",
+                                "anchor_to": "center",
+                                "offset": [0, 0]
+                            }
+                        },
+                        {
+                            "scope_top@cinema_guides_overlay.safe_line": {
+                                "size": ["100%", 1],
+                                "anchor_from": "top_left",
+                                "anchor_to": "top_left",
+                                "offset": [0, "12.9%"]
+                            }
+                        },
+                        {
+                            "scope_bot@cinema_guides_overlay.safe_line": {
+                                "size": ["100%", 1],
+                                "anchor_from": "bottom_left",
+                                "anchor_to": "bottom_left",
+                                "offset": [0, "-12.9%"]
+                            }
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+}
